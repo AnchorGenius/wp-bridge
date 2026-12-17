@@ -1,0 +1,303 @@
+{
+  "version": "2.0",
+  "description": "Shared fail-closed matching, extraction, and patching vectors verified identically across PHP SurgicalPatcher, WordPress Bridge, Astro, and Cloudflare EmDash engines.",
+  "visible_normalization": [
+    {
+      "name": "curly_apostrophe_and_quotes",
+      "input": "Read our brewer\u2019s \u201ccoffee grinder\u201d guide.",
+      "expected": "Read our brewer's \"coffee grinder\" guide."
+    },
+    {
+      "name": "html_entities_and_whitespace",
+      "input": "Compare  burr &amp;  blade\u00a0grinders\r\ntoday.",
+      "expected": "Compare burr & blade grinders today."
+    }
+  ],
+  "html_cases": [
+    {
+      "id": "html_insert_curly_apostrophe",
+      "operation": "insert",
+      "content": "<p>Read our brewer\u2019s coffee grinder guide before buying.</p>",
+      "before_excerpt": "Read our brewer's coffee grinder guide before buying.",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "https://brew.example/guides/grinders",
+      "expect_ok": true,
+      "expect_content": "<p>Read our brewer\u2019s <a href=\"https://brew.example/guides/grinders\">coffee grinder guide</a> before buying.</p>"
+    },
+    {
+      "id": "html_insert_amp_entity",
+      "operation": "insert",
+      "content": "<p>Compare burr &amp; blade grinders in our buying guide today.</p>",
+      "before_excerpt": "Compare burr & blade grinders in our buying guide today.",
+      "anchor_text": "buying guide",
+      "target_url": "/guides/buying",
+      "expect_ok": true,
+      "expect_content": "<p>Compare burr &amp; blade grinders in our <a href=\"/guides/buying\">buying guide</a> today.</p>"
+    },
+    {
+      "id": "html_insert_inside_strong",
+      "operation": "insert",
+      "content": "<p>Read our <strong>coffee grinder guide</strong> for espresso tips.</p>",
+      "before_excerpt": "Read our coffee grinder guide for espresso tips.",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": true,
+      "expect_content": "<p>Read our <strong><a href=\"/guides/grinders\">coffee grinder guide</a></strong> for espresso tips.</p>"
+    },
+    {
+      "id": "html_insert_attribute_with_gt",
+      "operation": "insert",
+      "content": "<p><span title=\"a > b\">Check our burr grinder guide</span> for daily tips.</p>",
+      "before_excerpt": "Check our burr grinder guide for daily tips.",
+      "anchor_text": "burr grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": true,
+      "expect_content": "<p><span title=\"a > b\">Check our <a href=\"/guides/grinders\">burr grinder guide</a></span> for daily tips.</p>"
+    },
+    {
+      "id": "html_insert_refuse_gt_attribute_text",
+      "operation": "insert",
+      "content": "<p><span title=\"burr grinder guide > other\">Unrelated text.</span></p>",
+      "before_excerpt": "burr grinder guide > other",
+      "anchor_text": "burr grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": false,
+      "expect_reason": "excerpt_not_found"
+    },
+    {
+      "id": "html_update_href_anchor_rel_preserves_class",
+      "operation": "update",
+      "content": "<p>Start with our <a class=\"cta\" href=\"/old-guide\" target=\"_blank\">old guide</a> before brewing.</p>",
+      "before_excerpt": "Start with our old guide before brewing.",
+      "existing_href": "/old-guide",
+      "existing_anchor": "old guide",
+      "target_url": "/new-grinder-guide",
+      "new_anchor_text": "new grinder guide",
+      "rel": "noopener noreferrer",
+      "expect_ok": true,
+      "expect_content": "<p>Start with our <a class=\"cta\" href=\"/new-grinder-guide\" target=\"_blank\" rel=\"noopener noreferrer\">new grinder guide</a> before brewing.</p>"
+    },
+    {
+      "id": "html_update_second_link_to_same_target",
+      "operation": "update",
+      "content": "<p>First see our <a href=\"/guides/grinders\">grinder overview</a> here.</p><p>Later check our <a href=\"/guides/grinders\">grinder overview</a> for calibration.</p>",
+      "before_excerpt": "Later check our grinder overview for calibration.",
+      "existing_href": "/guides/grinders",
+      "existing_anchor": "grinder overview",
+      "target_url": "/guides/calibration",
+      "new_anchor_text": "grinder calibration guide",
+      "expect_ok": true,
+      "expect_content": "<p>First see our <a href=\"/guides/grinders\">grinder overview</a> here.</p><p>Later check our <a href=\"/guides/calibration\">grinder calibration guide</a> for calibration.</p>"
+    },
+    {
+      "id": "html_update_refuse_image_link_anchor_change",
+      "operation": "update",
+      "content": "<p>See <a href=\"/guides/grinders\"><img src=\"/img.png\" alt=\"grinder\" /></a> today.</p>",
+      "before_excerpt": "See today.",
+      "existing_href": "/guides/grinders",
+      "target_url": "/guides/new",
+      "new_anchor_text": "burr grinder",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "html_update_refuse_unlisted_rel",
+      "operation": "update",
+      "content": "<p>Read our <a href=\"/old\">grinder guide</a> now.</p>",
+      "before_excerpt": "Read our grinder guide now.",
+      "existing_href": "/old",
+      "rel": "evil-rel",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "html_update_refuse_shortcode_anchor",
+      "operation": "update",
+      "content": "<p>Read our <a href=\"/old\">grinder guide</a> now.</p>",
+      "before_excerpt": "Read our grinder guide now.",
+      "existing_href": "/old",
+      "new_anchor_text": "[gallery ids=\"1\"]",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "html_remove_link_preserves_text",
+      "operation": "remove",
+      "content": "<p>Read our <a href=\"/old-guide\" rel=\"nofollow\">coffee grinder guide</a> today.</p>",
+      "before_excerpt": "Read our coffee grinder guide today.",
+      "existing_href": "/old-guide",
+      "existing_anchor": "coffee grinder guide",
+      "expect_ok": true,
+      "expect_content": "<p>Read our coffee grinder guide today.</p>"
+    },
+    {
+      "id": "html_remove_refuse_image_link",
+      "operation": "remove",
+      "content": "<p>See <a href=\"/old-guide\"><img src=\"/a.png\" alt=\"photo\" /></a> today.</p>",
+      "before_excerpt": "See today.",
+      "existing_href": "/old-guide",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    }
+  ],
+  "markdown_cases": [
+    {
+      "id": "md_refuse_indented_code_block",
+      "operation": "insert",
+      "format": "markdown",
+      "content": "Intro paragraph.\n\n    read our coffee grinder guide inside indented code\n",
+      "before_excerpt": "read our coffee grinder guide inside indented code",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "md_refuse_setext_heading",
+      "operation": "insert",
+      "format": "markdown",
+      "content": "Read our coffee grinder guide today\n===================================\n\nBody paragraph.\n",
+      "before_excerpt": "Read our coffee grinder guide today",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "md_refuse_bare_url",
+      "operation": "insert",
+      "format": "markdown",
+      "content": "Visit https://brew.example/coffee-grinder-guide for details.\n",
+      "before_excerpt": "https://brew.example/coffee-grinder-guide",
+      "anchor_text": "coffee-grinder-guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "mdx_refuse_export_const",
+      "operation": "insert",
+      "format": "mdx",
+      "content": "export const intro = \"Read our coffee grinder guide today.\";\n\nNormal body.\n",
+      "before_excerpt": "Read our coffee grinder guide today.",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "mdx_refuse_multiline_expression",
+      "operation": "insert",
+      "format": "mdx",
+      "content": "{\n  label: \"Read our coffee grinder guide today.\"\n}\n\nNormal body.\n",
+      "before_excerpt": "Read our coffee grinder guide today.",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "md_preserve_crlf_line_endings",
+      "operation": "insert",
+      "format": "markdown",
+      "content": "---\r\ntitle: \"Guide\"\r\n---\r\n\r\nRead our coffee grinder guide before brewing.\r\n",
+      "before_excerpt": "Read our coffee grinder guide before brewing.",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": true,
+      "expect_content": "---\r\ntitle: \"Guide\"\r\n---\r\n\r\nRead our [coffee grinder guide](/guides/grinders) before brewing.\r\n"
+    },
+    {
+      "id": "md_update_link_refuses_rel",
+      "operation": "update",
+      "format": "markdown",
+      "content": "Read our [coffee grinder guide](/old) today.\n",
+      "before_excerpt": "Read our coffee grinder guide today.",
+      "existing_href": "/old",
+      "rel": "nofollow",
+      "expect_ok": false,
+      "expect_reason": "unsupported_operation"
+    },
+    {
+      "id": "md_update_link_href_and_anchor",
+      "operation": "update",
+      "format": "markdown",
+      "content": "Read our [old grinder guide](/old) today.\n",
+      "before_excerpt": "Read our old grinder guide today.",
+      "existing_href": "/old",
+      "existing_anchor": "old grinder guide",
+      "target_url": "/guides/burr-grinders",
+      "new_anchor_text": "burr grinder guide",
+      "expect_ok": true,
+      "expect_content": "Read our [burr grinder guide](/guides/burr-grinders) today.\n"
+    },
+    {
+      "id": "md_remove_link",
+      "operation": "remove",
+      "format": "markdown",
+      "content": "Read our [coffee grinder guide](/old) today.\n",
+      "before_excerpt": "Read our coffee grinder guide today.",
+      "existing_href": "/old",
+      "expect_ok": true,
+      "expect_content": "Read our coffee grinder guide today.\n"
+    },
+    {
+      "id": "astro_component_refused",
+      "operation": "insert",
+      "format": "astro",
+      "content": "---\nconst title = 'Read our coffee grinder guide';\n---\n<p>Read our coffee grinder guide</p>\n",
+      "before_excerpt": "Read our coffee grinder guide",
+      "anchor_text": "coffee grinder guide",
+      "target_url": "/guides/grinders",
+      "expect_ok": false,
+      "expect_reason": "unsupported_block"
+    }
+  ],
+  "frontmatter_meta_cases": [
+    {
+      "id": "fm_refuse_empty_title_key",
+      "kind": "meta_title",
+      "content": "---\ntitle:\ndescription: \"Keep me safe\"\n---\n\nBody.\n",
+      "before_excerpt": "",
+      "after_excerpt": "New Title",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "fm_refuse_multiline_folded_block_scalar",
+      "kind": "meta_description",
+      "content": "---\ntitle: \"Guide\"\ndescription: >-\n  Multi-line description\n  across two lines.\n---\n\nBody.\n",
+      "before_excerpt": "",
+      "after_excerpt": "New single line description",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "fm_refuse_yaml_anchors",
+      "kind": "meta_title",
+      "content": "---\ndefaults: &def\n  lang: en\ntitle: \"Old Title\"\n---\n\nBody.\n",
+      "before_excerpt": "Old Title",
+      "after_excerpt": "New Title",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "fm_refuse_toml_frontmatter",
+      "kind": "meta_title",
+      "content": "+++\ntitle = \"Old Title\"\n+++\n\nBody.\n",
+      "before_excerpt": "Old Title",
+      "after_excerpt": "New Title",
+      "expect_ok": false,
+      "expect_reason": "unsafe_context"
+    },
+    {
+      "id": "fm_single_quoted_title_with_escaped_apostrophe",
+      "kind": "meta_title",
+      "content": "---\ntitle: 'Brewer''s Guide'\ndescription: \"Keep\"\n---\n\nBody.\n",
+      "before_excerpt": "Brewer's Guide",
+      "after_excerpt": "Updated Brewer's Guide",
+      "expect_ok": true,
+      "expect_contains": "title: \"Updated Brewer's Guide\""
+    }
+  ]
+}

@@ -3,8 +3,9 @@
 /**
  * Official WordPress Abilities API and MCP Adapter integration (WordPress 6.9+).
  *
- * Guarded with function_exists('wp_register_ability') so older WordPress
- * versions run without fatal errors.
+ * Exposes `anchorgenius/inspect-post`, `anchorgenius/propose-link-draft` (insert/update/remove),
+ * and `anchorgenius/propose-meta-draft`. Guarded with function_exists('wp_register_ability')
+ * so older WordPress versions run without fatal errors.
  */
 if (! defined('ABSPATH')) {
     exit;
@@ -36,7 +37,7 @@ class AnchorGenius_Bridge_Abilities
             self::CATEGORY_SLUG,
             [
                 'label' => 'AnchorGenius',
-                'description' => 'Safe editorial draft proposals for internal links and SEO metadata.',
+                'description' => 'Safe editorial inspection and draft proposals for internal links and SEO metadata.',
             ]
         );
     }
@@ -51,20 +52,71 @@ class AnchorGenius_Bridge_Abilities
         }
 
         wp_register_ability(
-            'anchorgenius/propose-link-draft',
+            'anchorgenius/inspect-post',
             [
-                'label' => 'Propose Internal Link Draft',
-                'description' => 'Creates a linked WordPress draft with a fail-closed internal link insertion inside an exact unique prose excerpt.',
+                'label' => 'Inspect Published Post Document',
+                'description' => 'Returns bounded prose blocks, existing links, SEO fields, and content SHA-256 revision hash for an eligible published post.',
                 'category' => self::CATEGORY_SLUG,
                 'input_schema' => [
                     'type' => 'object',
                     'additionalProperties' => false,
-                    'required' => ['post_id', 'before_excerpt', 'anchor_text', 'target_url'],
+                    'required' => ['post_id'],
+                    'properties' => [
+                        'post_id' => [
+                            'type' => 'integer',
+                            'minimum' => 1,
+                            'description' => 'ID of the published post or page to inspect.',
+                        ],
+                    ],
+                ],
+                'output_schema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'document_id' => ['type' => 'string'],
+                        'revision' => ['type' => 'string'],
+                        'content_format' => ['type' => 'string'],
+                        'seo' => ['type' => 'object'],
+                        'blocks' => ['type' => 'array'],
+                        'links' => ['type' => 'array'],
+                    ],
+                ],
+                'execute_callback' => [self::class, 'execute_inspect_post'],
+                'permission_callback' => [self::class, 'check_permission'],
+                'meta' => [
+                    'show_in_rest' => true,
+                    'annotations' => [
+                        'readonly' => true,
+                        'destructive' => false,
+                        'idempotent' => true,
+                    ],
+                ],
+            ]
+        );
+
+        wp_register_ability(
+            'anchorgenius/propose-link-draft',
+            [
+                'label' => 'Propose Internal Link Draft',
+                'description' => 'Creates an idempotent linked WordPress draft with a fail-closed link insert, update, or removal inside a unique prose excerpt.',
+                'category' => self::CATEGORY_SLUG,
+                'input_schema' => [
+                    'type' => 'object',
+                    'additionalProperties' => false,
+                    'required' => ['post_id', 'before_excerpt'],
                     'properties' => [
                         'post_id' => [
                             'type' => 'integer',
                             'minimum' => 1,
                             'description' => 'ID of the published post or page to copy into a draft.',
+                        ],
+                        'operation' => [
+                            'type' => 'string',
+                            'enum' => ['insert', 'update', 'remove'],
+                            'description' => 'Link edit operation (defaults to insert).',
+                        ],
+                        'expected_revision' => [
+                            'type' => 'string',
+                            'description' => 'Content revision hash from inspect-post (required for update and remove).',
                         ],
                         'before_excerpt' => [
                             'type' => 'string',
@@ -73,21 +125,35 @@ class AnchorGenius_Bridge_Abilities
                         ],
                         'anchor_text' => [
                             'type' => 'string',
-                            'minLength' => 1,
-                            'description' => 'Verbatim anchor phrase inside before_excerpt.',
+                            'description' => 'Verbatim anchor phrase inside before_excerpt (for insert).',
                         ],
                         'target_url' => [
                             'type' => 'string',
-                            'minLength' => 1,
-                            'description' => 'Target http, https, or root-relative URL for the link.',
+                            'description' => 'Target http, https, or root-relative URL for insert or update.',
+                        ],
+                        'existing_href' => [
+                            'type' => 'string',
+                            'description' => 'Existing link href for update or remove.',
+                        ],
+                        'existing_anchor' => [
+                            'type' => 'string',
+                            'description' => 'Existing anchor text for update or remove.',
+                        ],
+                        'new_anchor_text' => [
+                            'type' => 'string',
+                            'description' => 'Replacement anchor text for update.',
+                        ],
+                        'link_id' => [
+                            'type' => 'string',
+                            'description' => 'Link identifier from inspect-post.',
                         ],
                         'rel' => [
                             'type' => 'string',
-                            'description' => 'Optional space-separated rel attribute values.',
+                            'description' => 'Allowlisted rel tokens (or empty string on update to clear rel).',
                         ],
                         'patch_id' => [
                             'type' => 'string',
-                            'description' => 'Optional patch identifier for publish webhook tracking.',
+                            'description' => 'Optional patch identifier for idempotent drafting and publish webhooks.',
                         ],
                     ],
                 ],
@@ -101,6 +167,7 @@ class AnchorGenius_Bridge_Abilities
                         'before_excerpt' => ['type' => 'string'],
                         'after_excerpt' => ['type' => 'string'],
                         'block_index' => ['type' => 'integer'],
+                        'revision' => ['type' => 'string'],
                     ],
                 ],
                 'execute_callback' => [self::class, 'execute_propose_link_draft'],
@@ -110,7 +177,7 @@ class AnchorGenius_Bridge_Abilities
                     'annotations' => [
                         'readonly' => false,
                         'destructive' => false,
-                        'idempotent' => false,
+                        'idempotent' => true,
                     ],
                 ],
             ]
@@ -134,11 +201,11 @@ class AnchorGenius_Bridge_Abilities
                         ],
                         'meta_title' => [
                             'type' => 'string',
-                            'description' => 'Proposed SEO title.',
+                            'description' => 'Proposed SEO title (literal text, no template variables).',
                         ],
                         'meta_description' => [
                             'type' => 'string',
-                            'description' => 'Proposed SEO meta description.',
+                            'description' => 'Proposed SEO meta description (literal text, no template variables).',
                         ],
                         'draft_post_id' => [
                             'type' => 'integer',
@@ -179,10 +246,6 @@ class AnchorGenius_Bridge_Abilities
 
     /**
      * Fail-closed least-privilege permission check for Abilities API callers.
-     *
-     * Requires a valid positive post_id on an eligible published post plus edit_post
-     * on that post (and edit_post on draft_post_id whenever provided). Never falls back
-     * to broad edit_posts capability.
      */
     public static function check_permission(mixed $input = null): bool
     {
@@ -224,6 +287,27 @@ class AnchorGenius_Bridge_Abilities
     }
 
     /**
+     * Executes anchorgenius/inspect-post.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>|WP_Error
+     */
+    public static function execute_inspect_post(array $input)
+    {
+        if (! self::check_permission($input)) {
+            return new WP_Error('anchorgenius_forbidden', 'You do not have permission to inspect this post.');
+        }
+
+        $post = get_post(absint($input['post_id'] ?? 0));
+
+        if (! $post instanceof WP_Post) {
+            return new WP_Error('post_not_eligible', 'Post was not found.');
+        }
+
+        return AnchorGenius_Bridge_Block_Patcher::extract_document($post);
+    }
+
+    /**
      * Executes anchorgenius/propose-link-draft.
      *
      * @param  array<string, mixed>  $input
@@ -235,13 +319,9 @@ class AnchorGenius_Bridge_Abilities
             return new WP_Error('anchorgenius_forbidden', 'You do not have permission to edit this post.');
         }
 
-        $result = AnchorGenius_Bridge_Block_Patcher::create_link_draft(
+        $result = AnchorGenius_Bridge_Block_Patcher::create_or_reuse_link_draft(
             absint($input['post_id'] ?? 0),
-            isset($input['before_excerpt']) ? (string) $input['before_excerpt'] : '',
-            isset($input['anchor_text']) ? (string) $input['anchor_text'] : '',
-            isset($input['target_url']) ? (string) $input['target_url'] : '',
-            isset($input['rel']) && is_string($input['rel']) ? $input['rel'] : null,
-            isset($input['patch_id']) && is_string($input['patch_id']) ? $input['patch_id'] : null
+            $input
         );
 
         if (empty($result['ok'])) {

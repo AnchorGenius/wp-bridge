@@ -5,13 +5,16 @@
  * Rest_Controller, Abilities, and Webhook helpers.
  *
  * Run via:
- *   php integrations/wordpress/anchorgenius-bridge/tests/BlockPatcherTest.php
+ *   php tests/BlockPatcherTest.php
  */
 
 declare(strict_types=1);
 
 if (! defined('ABSPATH')) {
     define('ABSPATH', __DIR__.'/../');
+}
+if (! defined('ANCHORGENIUS_BRIDGE_VERSION')) {
+    define('ANCHORGENIUS_BRIDGE_VERSION', '2.0.0');
 }
 
 // ---- Minimal WordPress class & function stubs for standalone testing --------------------------
@@ -290,6 +293,62 @@ function update_post_meta(int $post_id, string $key, mixed $value): bool
     $GLOBALS['__agb_post_meta'][$post_id][$key] = $value;
 
     return true;
+}
+
+function delete_post_meta(int $post_id, string $key): bool
+{
+    unset($GLOBALS['__agb_post_meta'][$post_id][$key]);
+
+    return true;
+}
+
+function get_bloginfo(string $show = ''): string
+{
+    return $show === 'version' ? '6.7' : 'Example Site';
+}
+
+/**
+ * @param  array<string, mixed>  $data
+ */
+function wp_update_post(array $data, bool $wp_error = false): int|WP_Error
+{
+    $id = isset($data['ID']) ? (int) $data['ID'] : 0;
+
+    if ($id <= 0 || ! isset($GLOBALS['__agb_posts'][$id])) {
+        return new WP_Error('invalid_post', 'Post not found.');
+    }
+
+    $post = $GLOBALS['__agb_posts'][$id];
+    $old_status = (string) $post->post_status;
+
+    if (array_key_exists('post_content', $data) && is_string($data['post_content'])) {
+        $post->post_content = stripslashes($data['post_content']);
+    }
+
+    if (array_key_exists('post_status', $data) && is_string($data['post_status'])) {
+        $post->post_status = $data['post_status'];
+    }
+
+    $GLOBALS['__agb_posts'][$id] = $post;
+
+    // Mirror real WordPress transition_post_status firing inside wp_update_post()!
+    if (class_exists('AnchorGenius_Bridge_Webhook')) {
+        AnchorGenius_Bridge_Webhook::on_transition_post_status((string) $post->post_status, $old_status, $post);
+    }
+
+    return $id;
+}
+
+function wp_delete_post(int $post_id, bool $force_delete = false): WP_Post|false|null
+{
+    if (! isset($GLOBALS['__agb_posts'][$post_id])) {
+        return false;
+    }
+
+    $deleted = $GLOBALS['__agb_posts'][$post_id];
+    unset($GLOBALS['__agb_posts'][$post_id], $GLOBALS['__agb_post_meta'][$post_id]);
+
+    return $deleted;
 }
 
 function get_the_title(int $post_id): string
@@ -599,12 +658,48 @@ function serialize_blocks(array $blocks): string
     return implode('', array_map('serialize_block', $blocks));
 }
 
-require_once __DIR__.'/../includes/class-auth.php';
-require_once __DIR__.'/../includes/class-block-patcher.php';
-require_once __DIR__.'/../includes/class-seo-meta.php';
-require_once __DIR__.'/../includes/class-rest-controller.php';
-require_once __DIR__.'/../includes/class-abilities.php';
-require_once __DIR__.'/../includes/class-webhook.php';
+function plugin_dir_path(string $file): string
+{
+    return rtrim(dirname($file), '/').'/';
+}
+
+function is_admin(): bool
+{
+    return false;
+}
+
+function esc_html__(string $text, string $domain = 'default'): string
+{
+    return esc_html($text);
+}
+
+function __(string $text, string $domain = 'default'): string
+{
+    return $text;
+}
+
+function admin_url(string $path = ''): string
+{
+    return 'https://example.com/wp-admin/'.ltrim($path, '/');
+}
+
+function wp_nonce_field(string $action, string $name = '_wpnonce', bool $referer = true, bool $display = true): string
+{
+    $html = '<input type="hidden" name="'.esc_attr($name).'" value="nonce_'.esc_attr($action).'" />';
+
+    if ($display) {
+        echo $html;
+    }
+
+    return $html;
+}
+
+function add_action(string $hook, mixed $callback, int $priority = 10, int $accepted_args = 1): bool
+{
+    return true;
+}
+
+require_once __DIR__.'/../anchorgenius-bridge.php';
 
 // ---- Lightweight assertion harness ------------------------------------------------------------
 
@@ -1051,7 +1146,7 @@ agb_test('Private, draft, pending, future, trashed, and password-protected posts
     }
 });
 
-agb_test('stage_meta_draft requires service-user edit_post on source and linked draft, explicit META_SOURCE_POST linkage, and dead apply_staged_meta is removed', static function (): void {
+agb_test('stage_meta_draft requires service-user edit_post on source and linked draft, explicit META_SOURCE_POST linkage, and apply_staged_meta enforces edit_post', static function (): void {
     $GLOBALS['__agb_posts'][20] = new WP_Post(['ID' => 20, 'post_type' => 'post', 'post_status' => 'publish', 'post_title' => 'Source']);
     $GLOBALS['__agb_posts'][21] = new WP_Post(['ID' => 21, 'post_type' => 'post', 'post_status' => 'draft', 'post_parent' => 20, 'post_title' => 'Unrelated Child Draft']);
     $GLOBALS['__agb_current_user_id'] = 0;
@@ -1094,8 +1189,14 @@ agb_test('stage_meta_draft requires service-user edit_post on source and linked 
     agb_assert_true(! empty($ok['ok']), 'Explicit META_SOURCE_POST linked draft with authorized service user must succeed.');
     agb_assert_same('Approved Title', get_post_meta(21, '_anchorgenius_draft_title', true), 'Staged title should be written to authorized linked draft.');
 
-    // Dead unprotected apply_staged_meta() must be gone.
-    agb_assert_true(! method_exists(AnchorGenius_Bridge_Seo_Meta::class, 'apply_staged_meta'), 'Dead apply_staged_meta() method must be removed.');
+    // 6. apply_staged_meta() enforces current_user_can('edit_post', 20) and applies staged SEO meta cleanly.
+    $denied_apply = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(20);
+    agb_assert_true(empty($denied_apply['ok']) && $denied_apply['code'] === 'forbidden', 'apply_staged_meta without logged-in editor must fail closed.');
+    $GLOBALS['__agb_current_user_id'] = 9;
+    $applied = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(20);
+    agb_assert_true(! empty($applied['ok']), 'Authorized editor apply_staged_meta must succeed.');
+    agb_assert_same('Approved Title', get_post_meta(20, '_anchorgenius_draft_title', true), 'Applied SEO title must be written to source post.');
+    agb_assert_same('', get_post_meta(20, AnchorGenius_Bridge_Seo_Meta::META_STAGED_SEO, true), 'Staged meta must be cleared after apply.');
 });
 
 agb_test('create_link_draft enforces bound service user and preserves admin SVG/blocks under anonymous REST context', static function (): void {
@@ -1188,8 +1289,8 @@ agb_test('Webhook enforces HTTPS, uses wp_safe_remote_post, and sends replay-pro
     agb_assert_same(0, count($GLOBALS['__agb_safe_posts']), 'Insecure http:// webhook URL must not be sent.');
     agb_assert_same(0, count($GLOBALS['__agb_unsafe_posts']), 'wp_remote_post must never be called.');
 
-    // Valid https:// webhook URL sends via wp_safe_remote_post with timestamp + delivery + canonical HMAC.
-    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL, 'https://app.example.com/api/v1/webhooks/wordpress/1');
+    // Valid https:// webhook URL with /webhooks/wordpress/1 sends v2 signature bound to integration_id = 1.
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL, 'https://anchorgenius.com/api/v1/webhooks/wordpress/1');
     AnchorGenius_Bridge_Webhook::on_transition_post_status('publish', 'draft', $post);
     agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'HTTPS webhook must be sent via wp_safe_remote_post.');
     agb_assert_same(0, count($GLOBALS['__agb_unsafe_posts']), 'wp_remote_post must never be called.');
@@ -1203,11 +1304,221 @@ agb_test('Webhook enforces HTTPS, uses wp_safe_remote_post, and sends replay-pro
 
     agb_assert_true($ts !== '' && ctype_digit($ts), 'X-Webhook-Timestamp must be a numeric unix timestamp.');
     agb_assert_true($delivery !== '', 'X-Webhook-Delivery must be non-empty.');
+    agb_assert_same('2', $headers['X-Webhook-Version'] ?? '', 'Webhook should declare X-Webhook-Version: 2.');
     agb_assert_same(
-        AnchorGenius_Bridge_Webhook::sign_payload($body, 'secret%20<value>123456', $ts, $delivery),
+        AnchorGenius_Bridge_Webhook::sign_payload_v2('1', $body, 'secret%20<value>123456', $ts, $delivery),
         $sig,
-        'X-Webhook-Signature must match canonical timestamp.delivery.body HMAC-SHA256.'
+        'X-Webhook-Signature must match canonical v2 integration_id.timestamp.delivery.body HMAC-SHA256.'
     );
+
+    // Custom webhook URL without numeric suffix falls back to v1 canonical signature.
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL, 'https://hooks.example.com/wordpress-notify');
+    AnchorGenius_Bridge_Webhook::on_transition_post_status('publish', 'draft', $post);
+    agb_assert_same(2, count($GLOBALS['__agb_safe_posts']), 'Second webhook should be sent.');
+    $sent2 = $GLOBALS['__agb_safe_posts'][1];
+    $h2 = $sent2['args']['headers'];
+    agb_assert_same(
+        AnchorGenius_Bridge_Webhook::sign_payload((string) $sent2['args']['body'], 'secret%20<value>123456', (string) $h2['X-Webhook-Timestamp'], (string) $h2['X-Webhook-Delivery']),
+        (string) $h2['X-Webhook-Signature'],
+        'Legacy URL without integration_id falls back to v1 signature.'
+    );
+});
+
+agb_test('v2.0: shared matching-vectors.json HTML vectors match canonical behavior', static function (): void {
+    $vectors_path = is_file(__DIR__.'/fixtures/matching-vectors.json') ? __DIR__.'/fixtures/matching-vectors.json' : __DIR__.'/../../../spec/matching-vectors.json';
+    $raw = file_get_contents($vectors_path);
+    agb_assert_true(is_string($raw), 'matching-vectors.json must exist.');
+    $decoded = json_decode($raw, true);
+    agb_assert_true(is_array($decoded) && is_array($decoded['html_cases'] ?? null), 'matching-vectors.json must decode.');
+
+    foreach ($decoded['visible_normalization'] ?? [] as $normCase) {
+        agb_assert_same(
+            (string) $normCase['expected'],
+            AnchorGenius_Bridge_Block_Patcher::normalize_visible_text((string) $normCase['input']),
+            'Visible normalization mismatch for '.$normCase['name']
+        );
+    }
+
+    foreach ($decoded['html_cases'] as $vector) {
+        $op = (string) ($vector['operation'] ?? 'insert');
+        $content = (string) $vector['content'];
+        $id = (string) $vector['id'];
+        $params = [
+            'operation' => $op,
+            'before_excerpt' => (string) ($vector['before_excerpt'] ?? ''),
+            'anchor_text' => $vector['anchor_text'] ?? null,
+            'target_url' => $vector['target_url'] ?? null,
+            'existing_href' => $vector['existing_href'] ?? null,
+            'existing_anchor' => $vector['existing_anchor'] ?? null,
+            'new_anchor_text' => $vector['new_anchor_text'] ?? null,
+        ];
+
+        if (array_key_exists('rel', $vector)) {
+            $params['rel'] = $vector['rel'];
+        }
+
+        $res = AnchorGenius_Bridge_Block_Patcher::apply_operation($content, $params);
+
+        if (! empty($vector['expect_ok'])) {
+            agb_assert_true(! empty($res['ok']), "Vector {$id} expected ok=true, got: ".json_encode($res));
+
+            if (isset($vector['expect_content']) && is_string($vector['expect_content'])) {
+                agb_assert_same($vector['expect_content'], (string) $res['content'], "Vector {$id} output mismatch.");
+            }
+        } else {
+            agb_assert_true(empty($res['ok']), "Vector {$id} expected failure, got ok=true.");
+        }
+    }
+});
+
+agb_test('v2.0: document extraction, link update/remove, revision conflict (409), and idempotent patch_id', static function (): void {
+    $GLOBALS['__agb_current_user_id'] = 9;
+    $GLOBALS['__agb_user_caps'][9] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    $token = AnchorGenius_Bridge_Auth::generate_token(9);
+    $GLOBALS['__agb_current_user_id'] = 0;
+
+    $post = new WP_Post([
+        'ID' => 300,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Grinder Basics',
+        'post_content' => "<!-- wp:paragraph -->\n<p>Read our <a href=\"/old-guide\" class=\"btn\" rel=\"nofollow\">grinder&rsquo;s guide</a> before buying.</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:paragraph -->\n<p><a href=\"/img-target\"><img src=\"/hero.jpg\" alt=\"Hero\" /></a></p>\n<!-- /wp:paragraph -->",
+    ]);
+    $GLOBALS['__agb_posts'][300] = $post;
+    $GLOBALS['__agb_url_map']['https://example.com/grinder-basics'] = 300;
+    $headers = ['Authorization' => 'Bearer '.$token['token']];
+
+    $doc_res = AnchorGenius_Bridge_Rest_Controller::handle_document(new WP_REST_Request('/anchorgenius/v1/document', $headers, ['url' => 'https://example.com/grinder-basics']));
+    agb_assert_same(200, $doc_res->status, '/document must return 200.');
+    $rev = (string) $doc_res->data['revision'];
+    agb_assert_true(isset($doc_res->data['permalink']) && is_string($doc_res->data['permalink']), '/document must emit permalink.');
+    agb_assert_same('none', $doc_res->data['seo']['provider'] ?? null, '/document seo must emit canonical provider key.');
+    agb_assert_same(true, $doc_res->data['blocks'][0]['eligible'] ?? null, '/document blocks must emit canonical eligible key.');
+    agb_assert_same(2, count($doc_res->data['links']), 'Should list both text link and image link.');
+    agb_assert_same(true, $doc_res->data['links'][0]['editable'], 'Text link must be editable.');
+    agb_assert_same(true, $doc_res->data['links'][0]['supports_rel'] ?? null, 'WordPress links must report supports_rel=true.');
+    agb_assert_true(str_contains((string) ($doc_res->data['links'][0]['anchor_text'] ?? ''), 'grinder'), 'WordPress links must emit canonical anchor_text.');
+    agb_assert_true(str_contains((string) ($doc_res->data['links'][0]['context_excerpt'] ?? ''), 'Read our'), 'WordPress links must emit canonical context_excerpt.');
+    agb_assert_same(false, $doc_res->data['links'][1]['editable'], 'Image-only link must be marked non-editable.');
+
+    // Wrong expected_revision returns HTTP 409 revision_conflict!
+    $stale_err = AnchorGenius_Bridge_Rest_Controller::handle_create_link_draft(new WP_REST_Request('/anchorgenius/v1/drafts/link', $headers, [
+        'url' => 'https://example.com/grinder-basics',
+        'operation' => 'update',
+        'expected_revision' => 'sha256:0000000000000000',
+        'before_excerpt' => "Read our grinder's guide before buying.",
+        'existing_href' => '/old-guide',
+        'target_url' => '/new-guide',
+    ]));
+    agb_assert_true(is_wp_error($stale_err), 'Stale revision must return WP_Error.');
+    agb_assert_same('revision_conflict', $stale_err->get_error_code(), 'Stale revision code must be revision_conflict.');
+    agb_assert_same(409, $stale_err->get_error_data()['status'], 'revision_conflict must map to HTTP 409.');
+
+    // Image-only link update is refused with unsupported_block!
+    $img_err = AnchorGenius_Bridge_Block_Patcher::patch_link_update($post->post_content, [
+        'before_excerpt' => '<a href="/img-target"><img src="/hero.jpg" alt="Hero" /></a>',
+        'existing_href' => '/img-target',
+        'target_url' => '/new-target',
+    ]);
+    agb_assert_true(empty($img_err['ok']), 'Image-only link update must fail closed.');
+    agb_assert_same('unsupported_block', $img_err['code'], 'Image-only link must return unsupported_block.');
+
+    // Update link href, anchor, and clear rel while keeping class="btn" + idempotent patch_id reuse!
+    $update_req = new WP_REST_Request('/anchorgenius/v1/drafts/link', $headers, [
+        'url' => 'https://example.com/grinder-basics',
+        'operation' => 'update',
+        'expected_revision' => $rev,
+        'before_excerpt' => "Read our grinder's guide before buying.",
+        'link_id' => $doc_res->data['links'][0]['link_id'],
+        'existing_href' => '/old-guide',
+        'target_url' => '/new-guide',
+        'new_anchor_text' => 'burr grinder guide',
+        'rel' => '',
+        'patch_id' => '901',
+    ]);
+    $u1 = AnchorGenius_Bridge_Rest_Controller::handle_create_link_draft($update_req);
+    agb_assert_same(201, $u1->status, 'First update draft returns 201.');
+    $draft_post = get_post((int) $u1->data['draft_post_id']);
+    agb_assert_true(str_contains($draft_post->post_content, '<a href="/new-guide" class="btn">burr grinder guide</a>'), 'Updated link must clear rel, update href/anchor, and keep class.');
+
+    $u2 = AnchorGenius_Bridge_Rest_Controller::handle_create_link_draft($update_req);
+    agb_assert_same(200, $u2->status, 'Idempotent retry returns 200.');
+    agb_assert_same($u1->data['draft_post_id'], $u2->data['draft_post_id'], 'Idempotent retry reuses the same draft post ID.');
+
+    // Remove link unwraps cleanly keeping visible text!
+    $removed = AnchorGenius_Bridge_Block_Patcher::patch_link_remove($post->post_content, [
+        'before_excerpt' => "Read our grinder's guide before buying.",
+        'existing_href' => '/old-guide',
+    ]);
+    agb_assert_true(! empty($removed['ok']), 'Link remove should succeed.');
+    agb_assert_true(str_contains((string) $removed['content'], '<p>Read our grinder&rsquo;s guide before buying.</p>'), 'Link remove must keep inner text and entities intact.');
+});
+
+agb_test('v2.0: wp-admin Apply blocks human-edit conflict, composes two patches, blocks direct draft publish, and refuses shortcodes & SEO templates', static function (): void {
+    $GLOBALS['__agb_current_user_id'] = 11;
+    $GLOBALS['__agb_user_caps'][11] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    AnchorGenius_Bridge_Auth::generate_token(11);
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL, 'https://anchorgenius.com/api/v1/webhooks/wordpress/7');
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET, '0123456789abcdef0123456789abcdef');
+
+    // Anchor containing [gallery] or <!-- wp: is rejected!
+    $sc_anchor = AnchorGenius_Bridge_Block_Patcher::patch_content('<p>Use [gallery] here.</p>', 'Use [gallery] here.', '[gallery]', '/x');
+    agb_assert_true(empty($sc_anchor['ok']) && $sc_anchor['code'] === 'invalid_input', 'Shortcode in anchor_text must be rejected.');
+    $wp_anchor = AnchorGenius_Bridge_Block_Patcher::patch_content('<p>Use <!-- wp:foo --> here.</p>', 'Use <!-- wp:foo --> here.', '<!-- wp:foo', '/x');
+    agb_assert_true(empty($wp_anchor['ok']) && $wp_anchor['code'] === 'invalid_input', 'Gutenberg comment in anchor_text must be rejected.');
+
+    $post = new WP_Post([
+        'ID' => 400,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Brewing',
+        'post_content' => "<!-- wp:paragraph -->\n<p>First paragraph mentions coffee grinders clearly.</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:paragraph -->\n<p>Second paragraph mentions gooseneck kettles clearly.</p>\n<!-- /wp:paragraph -->",
+    ]);
+    $GLOBALS['__agb_posts'][400] = $post;
+
+    // SEO template variable refusal (%%title%% and %sep%).
+    $bad_seo1 = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(400, '%%title%% | Brand', null, null, '701');
+    agb_assert_true(empty($bad_seo1['ok']) && $bad_seo1['code'] === 'invalid_meta_template', '%%title%% template variable must be refused.');
+    $bad_seo2 = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(400, null, 'Great guide %sep% coffee', null, '702');
+    agb_assert_true(empty($bad_seo2['ok']) && $bad_seo2['code'] === 'invalid_meta_template', '%sep% template variable must be refused.');
+
+    // Stage two drafts from the same revision.
+    $d1 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(400, 'First paragraph mentions coffee grinders clearly.', 'coffee grinders', '/grinders', null, '801');
+    $d2 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(400, 'Second paragraph mentions gooseneck kettles clearly.', 'gooseneck kettles', '/kettles', null, '802');
+    agb_assert_true(! empty($d1['ok']) && ! empty($d2['ok']), 'Both drafts should be created.');
+
+    // Direct publishing of a linked draft copy MUST be forced back to draft!
+    $filtered = AnchorGenius_Bridge_Block_Patcher::prevent_direct_publish_of_draft_copy(
+        ['post_status' => 'publish'],
+        ['ID' => (int) $d1['draft_post_id']]
+    );
+    agb_assert_same('draft', $filtered['post_status'], 'Direct publishing of linked draft copy must be blocked.');
+
+    // Applying d1 then d2 composes cleanly without clobbering d1!
+    $a1 = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source((int) $d1['draft_post_id']);
+    $a2 = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source((int) $d2['draft_post_id']);
+    agb_assert_true(! empty($a1['ok']) && ! empty($a2['ok']), 'Sequential apply of two drafts must succeed.');
+    agb_assert_true(str_contains($GLOBALS['__agb_posts'][400]->post_content, '<a href="/grinders">coffee grinders</a>'), 'First link must survive second apply.');
+    agb_assert_true(str_contains($GLOBALS['__agb_posts'][400]->post_content, '<a href="/kettles">gooseneck kettles</a>'), 'Second link must be applied.');
+    agb_assert_same(null, get_post((int) $d1['draft_post_id']), 'Applied draft copy 1 must be deleted.');
+
+    // Draft created before a human edits the live post MUST conflict on apply without overwriting!
+    $d3 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(400, 'First paragraph mentions coffee grinders clearly.', 'First paragraph', '/intro', null, '803');
+    // Wait: coffee grinders is already linked in p1, so let's draft on a fresh paragraph in post 401.
+    $GLOBALS['__agb_posts'][401] = new WP_Post([
+        'ID' => 401,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Water',
+        'post_content' => '<p>Filtered water improves espresso extraction.</p>',
+    ]);
+    $d_human = AnchorGenius_Bridge_Block_Patcher::create_link_draft(401, 'Filtered water improves espresso extraction.', 'espresso extraction', '/espresso', null, '804');
+    agb_assert_true(! empty($d_human['ok']), 'Draft before human edit should succeed.');
+    // Human edits post 401 directly in wp-admin!
+    $GLOBALS['__agb_posts'][401]->post_content = '<p>Filtered water improves espresso extraction and crema balance.</p>';
+    $conflict = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source((int) $d_human['draft_post_id']);
+    agb_assert_true(empty($conflict['ok']) && $conflict['code'] === 'source_modified_conflict', 'Applying draft after human edit must return source_modified_conflict.');
+    agb_assert_same('<p>Filtered water improves espresso extraction and crema balance.</p>', $GLOBALS['__agb_posts'][401]->post_content, 'Human edit must NOT be overwritten.');
 });
 
 agb_test('SEO plugin meta keys and Abilities API missing-function guard work cleanly', static function (): void {
@@ -1238,5 +1549,106 @@ agb_test('SEO plugin meta keys and Abilities API missing-function guard work cle
     agb_assert_true(true, 'Abilities guard returned cleanly.');
 });
 
-echo sprintf("\nSummary: %d passed, %d failed\n", $passed, $failed);
-exit($failed > 0 ? 1 : 0);
+agb_test('H4/H5/M9: meta box has zero nested <form>, unrelated edits never fire webhooks, Apply fires once, and meta staging merges & reuses patch_id', static function (): void {
+    $GLOBALS['__agb_current_user_id'] = 12;
+    $GLOBALS['__agb_user_caps'][12] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    $token = AnchorGenius_Bridge_Auth::generate_token(12);
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL, 'https://anchorgenius.com/api/v1/webhooks/wordpress/15');
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET, '0123456789abcdef0123456789abcdef');
+    $headers = ['Authorization' => 'Bearer '.$token['token']];
+
+    $post = new WP_Post([
+        'ID' => 500,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Espresso Ratios',
+        'post_content' => "<!-- wp:paragraph -->\n<p>Check our coffee grinder guide for dialing in espresso.</p>\n<!-- /wp:paragraph -->",
+    ]);
+    $GLOBALS['__agb_posts'][500] = $post;
+
+    // 1. Create a link draft with patch_id=950 (writes META_LAST_DRAFT audit on source post 500).
+    $draft = AnchorGenius_Bridge_Block_Patcher::create_link_draft(500, 'coffee grinder guide for dialing in espresso.', 'coffee grinder guide', '/grinders', null, '950');
+    agb_assert_true(! empty($draft['ok']), 'Link draft creation must succeed.');
+    $draft_post = get_post((int) $draft['draft_post_id']);
+    agb_assert_true($draft_post instanceof WP_Post, 'Draft post must exist.');
+
+    // H4: Render meta box for the linked draft -> MUST NOT contain any <form> tag inside add_meta_box!
+    anchorgenius_bridge_apply_form_queue(null, true);
+    ob_start();
+    anchorgenius_bridge_render_review_meta_box($draft_post);
+    $box_html = (string) ob_get_clean();
+    agb_assert_true(! str_contains(strtolower($box_html), '<form'), 'Meta box HTML must NEVER contain nested <form> tags.');
+    agb_assert_true(str_contains($box_html, 'form="agb-apply-draft-form-'.$draft_post->ID.'"'), 'Meta box must bind submit button via HTML5 form attribute.');
+
+    ob_start();
+    anchorgenius_bridge_render_apply_forms();
+    $footer_html = (string) ob_get_clean();
+    agb_assert_true(str_contains($footer_html, '<form id="agb-apply-draft-form-'.$draft_post->ID.'"'), 'admin_footer must render the standalone apply draft form.');
+
+    // H5a: An unrelated editor edit (publish -> publish) on source post 500 while draft 950 is pending MUST NOT send any webhook!
+    wp_update_post(['ID' => 500, 'post_status' => 'publish']);
+    agb_assert_same(0, count($GLOBALS['__agb_safe_posts']), 'Unrelated publish->publish edit with pending draft must fire ZERO webhooks.');
+
+    // H5b: Applying the draft MUST fire EXACTLY ONE webhook (never 2!) and MUST NOT leave META_PATCH_ID on post 500!
+    $applied = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source((int) $draft['draft_post_id']);
+    agb_assert_true(! empty($applied['ok']), 'apply_draft_to_source must succeed.');
+    agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'apply_draft_to_source must fire EXACTLY ONE webhook.');
+    $wh_body = json_decode((string) $GLOBALS['__agb_safe_posts'][0]['args']['body'], true);
+    agb_assert_same('950', $wh_body['patch_id'] ?? null, 'Apply webhook must carry patch_id 950.');
+    agb_assert_same('', get_post_meta(500, AnchorGenius_Bridge_Block_Patcher::META_PATCH_ID, true), 'META_PATCH_ID must not remain permanently on published source post.');
+
+    // Subsequent unrelated edit after Apply STILL fires ZERO webhooks!
+    wp_update_post(['ID' => 500, 'post_status' => 'publish']);
+    agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'Future unrelated edits after Apply must fire ZERO webhooks.');
+
+    // M9: Staging meta_title (patch 951) then meta_description (patch 952) preserves BOTH; retrying 951 returns HTTP 200 idempotent_reuse!
+    $r1 = AnchorGenius_Bridge_Rest_Controller::handle_stage_meta_draft(new WP_REST_Request('/anchorgenius/v1/drafts/meta', $headers, [
+        'post_id' => 500,
+        'meta_title' => 'Espresso Ratios Guide',
+        'patch_id' => '951',
+    ]));
+    agb_assert_same(201, $r1->status, 'First meta_title stage returns 201.');
+
+    $r2 = AnchorGenius_Bridge_Rest_Controller::handle_stage_meta_draft(new WP_REST_Request('/anchorgenius/v1/drafts/meta', $headers, [
+        'post_id' => 500,
+        'meta_description' => 'Dial in your 1:2 espresso extraction ratio.',
+        'patch_id' => '952',
+    ]));
+    agb_assert_same(201, $r2->status, 'Second meta_description stage returns 201.');
+    agb_assert_same('Espresso Ratios Guide', $r2->data['meta_title'], 'Staging description must preserve already-staged title.');
+    agb_assert_same('Dial in your 1:2 espresso extraction ratio.', $r2->data['meta_description'], 'Staged description must be stored.');
+    agb_assert_same(['951', '952'], $r2->data['patch_ids'], 'Both patch IDs must be tracked.');
+
+    $r1_retry = AnchorGenius_Bridge_Rest_Controller::handle_stage_meta_draft(new WP_REST_Request('/anchorgenius/v1/drafts/meta', $headers, [
+        'post_id' => 500,
+        'meta_title' => 'Espresso Ratios Guide',
+        'patch_id' => '951',
+    ]));
+    agb_assert_same(200, $r1_retry->status, 'Duplicate patch_id meta stage must return 200.');
+    agb_assert_same(true, $r1_retry->data['idempotent_reuse'], 'Duplicate patch_id must report idempotent_reuse=true.');
+    agb_assert_same('Dial in your 1:2 espresso extraction ratio.', $r1_retry->data['meta_description'], 'Idempotent retry must not wipe description.');
+
+    // H4 for staged meta box: zero nested <form> tags!
+    anchorgenius_bridge_apply_form_queue(null, true);
+    ob_start();
+    anchorgenius_bridge_render_review_meta_box($GLOBALS['__agb_posts'][500]);
+    $meta_box_html = (string) ob_get_clean();
+    agb_assert_true(! str_contains(strtolower($meta_box_html), '<form'), 'Staged meta review box must NEVER contain nested <form> tags.');
+    agb_assert_true(str_contains($meta_box_html, 'form="agb-apply-meta-form-500"'), 'Staged meta review box must use HTML5 form attribute.');
+
+    // Applying staged meta writes both fields and fires webhooks for both patch IDs 951 and 952!
+    $meta_applied = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(500);
+    agb_assert_true(! empty($meta_applied['ok']), 'apply_staged_meta must succeed.');
+    agb_assert_same('Espresso Ratios Guide', get_post_meta(500, '_anchorgenius_draft_title', true), 'Title must be applied.');
+    agb_assert_same('Dial in your 1:2 espresso extraction ratio.', get_post_meta(500, '_anchorgenius_draft_description', true), 'Description must be applied.');
+    agb_assert_same(3, count($GLOBALS['__agb_safe_posts']), 'Applying merged title + description meta must fire webhooks for both patch IDs.');
+    $wh2 = json_decode((string) $GLOBALS['__agb_safe_posts'][1]['args']['body'], true);
+    $wh3 = json_decode((string) $GLOBALS['__agb_safe_posts'][2]['args']['body'], true);
+    agb_assert_same('951', $wh2['patch_id'] ?? null, 'First meta webhook must carry patch_id 951.');
+    agb_assert_same('952', $wh3['patch_id'] ?? null, 'Second meta webhook must carry patch_id 952.');
+});
+
+if (realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? '')) === realpath(__FILE__)) {
+    echo sprintf("\nSummary: %d passed, %d failed\n", $passed, $failed);
+    exit($failed > 0 ? 1 : 0);
+}

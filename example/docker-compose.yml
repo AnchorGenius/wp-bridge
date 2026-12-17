@@ -1,0 +1,28 @@
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wp
+      MARIADB_PASSWORD: wp_dev_password
+      MARIADB_ROOT_PASSWORD: wp_root_dev_password
+    volumes:
+      - db_data:/var/lib/mysql
+
+  wordpress:
+    image: wordpress:6.7-php8.3-apache
+    depends_on:
+      - db
+    ports:
+      - "127.0.0.1:8085:80"
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wp
+      WORDPRESS_DB_PASSWORD: wp_dev_password
+      WORDPRESS_DEBUG: 1
+    volumes:
+      - ..:/var/www/html/wp-content/plugins/anchorgenius-bridge:ro
+
+volumes:
+  db_data:

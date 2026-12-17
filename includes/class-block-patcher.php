@@ -1,11 +1,16 @@
 <?php
 
 /**
- * Fail-closed surgical prose block patcher for Gutenberg blocks and Classic HTML.
+ * Fail-closed surgical prose block extractor and patcher for Gutenberg blocks and Classic HTML (v2.0).
  *
- * Patches only plain prose inside core/paragraph and core/list-item blocks
- * (or balanced <p>/<li> tags in Classic HTML). Never modifies block JSON attributes,
- * shortcodes, headings, code blocks, raw HTML blocks, or existing links.
+ * Supports:
+ * - Document inspection (`extract_document`): bounded prose blocks, existing links, and content SHA-256 revision.
+ * - Link insertion (`insert`), update (`update`: href, anchor, rel), and unlink (`remove`).
+ * - Visible-text normalized matching (curly quotes, HTML entities, inline formatting, whitespace) mapped back
+ *   to exact raw byte offsets without mutating block JSON attributes, shortcodes, headings, code blocks, or HTML blocks.
+ * - Idempotent linked drafts keyed by `patch_id`, optimistic concurrency via `expected_revision`,
+ *   direct-publish prevention on draft copies, and wp-admin "Apply to original" with conflict detection and
+ *   sequential multi-patch composition.
  */
 if (! defined('ABSPATH')) {
     exit;
@@ -19,6 +24,10 @@ class AnchorGenius_Bridge_Block_Patcher
 
     public const META_DIFF = '_anchorgenius_diff';
 
+    public const META_PATCH_SPEC = '_anchorgenius_patch_spec';
+
+    public const META_LAST_APPLIED_REVISION = '_anchorgenius_last_applied_revision';
+
     /**
      * Block names eligible for surgical text patching.
      *
@@ -30,7 +39,123 @@ class AnchorGenius_Bridge_Block_Patcher
     ];
 
     /**
-     * Patches a post content string in memory without touching the database.
+     * Allowlisted HTML rel attribute tokens.
+     *
+     * @var list<string>
+     */
+    private const ALLOWED_REL_TOKENS = [
+        'nofollow',
+        'ugc',
+        'sponsored',
+        'noopener',
+        'noreferrer',
+    ];
+
+    /**
+     * Maximum blocks and links returned by extract_document().
+     */
+    private const MAX_BLOCKS = 200;
+
+    private const MAX_LINKS = 200;
+
+    /**
+     * Computes the canonical content-only SHA-256 revision hash.
+     */
+    public static function compute_revision(string $content): string
+    {
+        return 'sha256:'.hash('sha256', $content);
+    }
+
+    /**
+     * Registers WordPress hooks that prevent accidental direct publishing of linked SEO draft copies.
+     */
+    public static function register_hooks(): void
+    {
+        if (function_exists('add_filter')) {
+            add_filter('wp_insert_post_data', [self::class, 'prevent_direct_publish_of_draft_copy'], 10, 2);
+        }
+    }
+
+    /**
+     * Forces linked SEO draft copies to remain in draft status if someone clicks Publish directly on the copy.
+     *
+     * @param  array<string, mixed>  $data
+     * @param  array<string, mixed>  $postarr
+     * @return array<string, mixed>
+     */
+    public static function prevent_direct_publish_of_draft_copy(array $data, array $postarr): array
+    {
+        $post_id = isset($postarr['ID']) ? absint($postarr['ID']) : 0;
+
+        if ($post_id <= 0) {
+            return $data;
+        }
+
+        $source_id = (int) get_post_meta($post_id, self::META_SOURCE_POST, true);
+
+        if ($source_id <= 0) {
+            return $data;
+        }
+
+        $status = isset($data['post_status']) && is_string($data['post_status']) ? $data['post_status'] : '';
+
+        if (in_array($status, ['publish', 'future', 'private'], true)) {
+            $data['post_status'] = 'draft';
+        }
+
+        return $data;
+    }
+
+    /**
+     * Extracts bounded prose blocks, existing links, SEO metadata, and content revision from a published post.
+     *
+     * @return array<string, mixed>
+     */
+    public static function extract_document(WP_Post $post): array
+    {
+        $content = (string) $post->post_content;
+        $has_blocks = self::content_has_blocks($content);
+        $blocks = [];
+        $links = [];
+
+        if ($has_blocks) {
+            $parsed = parse_blocks($content);
+            $block_index = 0;
+            self::collect_gutenberg_document($parsed, $block_index, $blocks, $links);
+        } else {
+            self::collect_classic_document($content, $blocks, $links);
+        }
+
+        $seo = AnchorGenius_Bridge_Seo_Meta::read_post_meta((int) $post->ID);
+        $total_blocks = count($blocks);
+        $total_links = count($links);
+        $truncated = $total_blocks > self::MAX_BLOCKS || $total_links > self::MAX_LINKS;
+
+        return [
+            'document_id' => (string) $post->ID,
+            'post_id' => (int) $post->ID,
+            'url' => (string) get_permalink($post->ID),
+            'permalink' => (string) get_permalink($post->ID),
+            'revision' => self::compute_revision($content),
+            'content_format' => $has_blocks ? 'gutenberg' : 'classic_html',
+            'status' => (string) $post->post_status,
+            'collection' => (string) $post->post_type,
+            'field' => 'post_content',
+            'seo' => [
+                'title' => $seo['title'],
+                'description' => $seo['meta_description'],
+                'provider' => $seo['seo_plugin'],
+            ],
+            'blocks' => array_slice($blocks, 0, self::MAX_BLOCKS),
+            'links' => array_slice($links, 0, self::MAX_LINKS),
+            'truncated' => $truncated,
+            'total_blocks' => $total_blocks,
+            'total_links' => $total_links,
+        ];
+    }
+
+    /**
+     * Patches a post content string in memory (insert operation, backwards-compatible signature).
      *
      * @return array<string, mixed>
      */
@@ -41,34 +166,98 @@ class AnchorGenius_Bridge_Block_Patcher
         string $target_url,
         ?string $rel = null
     ): array {
-        $validation = self::validate_inputs($before_excerpt, $anchor_text, $target_url);
-
-        if ($validation !== true) {
-            return $validation;
-        }
-
-        $safe_url = self::sanitize_target_url($target_url);
-
-        if ($safe_url === null) {
-            return self::error('invalid_target_url', 'Target URL must be an http, https, or root-relative path.');
-        }
-
-        $anchor_html = self::build_anchor_html($anchor_text, $safe_url, $rel);
-        $after_excerpt = self::replace_once($before_excerpt, $anchor_text, $anchor_html);
-
-        if (self::content_has_blocks($content)) {
-            return self::patch_gutenberg_content($content, $before_excerpt, $anchor_text, $after_excerpt);
-        }
-
-        return self::patch_classic_html($content, $before_excerpt, $anchor_text, $after_excerpt);
+        return self::apply_operation($content, [
+            'operation' => 'insert',
+            'before_excerpt' => $before_excerpt,
+            'anchor_text' => $anchor_text,
+            'target_url' => $target_url,
+            'rel' => $rel,
+        ]);
     }
 
     /**
-     * Applies a fail-closed link patch and saves it as a linked Draft copy.
+     * Updates an existing link (href, anchor, and/or rel) inside a single unique eligible prose excerpt.
      *
-     * Live published content is never overwritten directly. Requires a published,
-     * non-password-protected post of an allowed type and a bound service user
-     * holding edit_post permission on the target post.
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    public static function patch_link_update(string $content, array $params): array
+    {
+        $params['operation'] = 'update';
+
+        return self::apply_operation($content, $params);
+    }
+
+    /**
+     * Removes an existing link (preserving visible anchor text) inside a single unique eligible prose excerpt.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    public static function patch_link_remove(string $content, array $params): array
+    {
+        $params['operation'] = 'remove';
+
+        return self::apply_operation($content, $params);
+    }
+
+    /**
+     * Dispatches an in-memory link insert, update, or remove operation against Gutenberg or Classic HTML.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    public static function apply_operation(string $content, array $params): array
+    {
+        $operation = isset($params['operation']) && is_string($params['operation'])
+            ? strtolower(trim($params['operation']))
+            : 'insert';
+
+        if (! in_array($operation, ['insert', 'update', 'remove'], true)) {
+            return self::error('unsupported_operation', 'Unsupported link operation. Use insert, update, or remove.');
+        }
+
+        $before_excerpt = isset($params['before_excerpt']) && is_string($params['before_excerpt'])
+            ? $params['before_excerpt']
+            : '';
+
+        if (trim($before_excerpt) === '') {
+            return self::error('invalid_input', 'before_excerpt is required.');
+        }
+
+        if ($operation === 'insert') {
+            $anchor_text = isset($params['anchor_text']) && is_string($params['anchor_text']) ? $params['anchor_text'] : '';
+            $target_url = isset($params['target_url']) && is_string($params['target_url']) ? $params['target_url'] : '';
+            $rel = isset($params['rel']) && is_string($params['rel']) ? $params['rel'] : null;
+
+            $validation = self::validate_insert_inputs($before_excerpt, $anchor_text, $target_url, $rel);
+
+            if ($validation !== true) {
+                return $validation;
+            }
+        } elseif ($operation === 'update') {
+            $validation = self::validate_update_inputs($params);
+
+            if ($validation !== true) {
+                return $validation;
+            }
+        } else {
+            $validation = self::validate_remove_inputs($params);
+
+            if ($validation !== true) {
+                return $validation;
+            }
+        }
+
+        if (self::content_has_blocks($content)) {
+            return self::apply_gutenberg_operation($content, $operation, $params);
+        }
+
+        return self::apply_classic_operation($content, $operation, $params);
+    }
+
+    /**
+     * Backwards-compatible wrapper for creating a linked draft for an insert operation.
      *
      * @return array<string, mixed>
      */
@@ -78,8 +267,31 @@ class AnchorGenius_Bridge_Block_Patcher
         string $anchor_text,
         string $target_url,
         ?string $rel = null,
-        ?string $patch_id = null
+        ?string $patch_id = null,
+        ?string $expected_revision = null
     ): array {
+        return self::create_or_reuse_link_draft($post_id, [
+            'operation' => 'insert',
+            'before_excerpt' => $before_excerpt,
+            'anchor_text' => $anchor_text,
+            'target_url' => $target_url,
+            'rel' => $rel,
+            'patch_id' => $patch_id,
+            'expected_revision' => $expected_revision,
+        ]);
+    }
+
+    /**
+     * Applies a fail-closed link insert/update/remove and saves it as an idempotent linked Draft copy.
+     *
+     * Live published content is never overwritten directly. Enforces optimistic concurrency
+     * (`expected_revision`) and reuses an existing draft copy when `patch_id` was already staged.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    public static function create_or_reuse_link_draft(int $post_id, array $params): array
+    {
         $post = get_post($post_id);
 
         if (! $post instanceof WP_Post || ! AnchorGenius_Bridge_Auth::is_post_eligible($post)) {
@@ -95,14 +307,63 @@ class AnchorGenius_Bridge_Block_Patcher
             );
         }
 
+        $operation = isset($params['operation']) && is_string($params['operation'])
+            ? strtolower(trim($params['operation']))
+            : 'insert';
+        $clean_patch_id = isset($params['patch_id']) && is_string($params['patch_id'])
+            ? sanitize_text_field($params['patch_id'])
+            : '';
+
+        // Idempotent retry by patch_id: return existing linked draft copy without creating duplicates.
+        if ($clean_patch_id !== '') {
+            $existing_draft = self::find_existing_draft_by_patch_id((int) $post->ID, $clean_patch_id);
+
+            if ($existing_draft instanceof WP_Post) {
+                $existing_diff = get_post_meta($existing_draft->ID, self::META_DIFF, true);
+                $diff = is_array($existing_diff) ? $existing_diff : [
+                    'before_excerpt' => '',
+                    'after_excerpt' => '',
+                    'block_index' => 0,
+                    'block_name' => '',
+                ];
+
+                return [
+                    'ok' => true,
+                    'draft_id' => (int) $existing_draft->ID,
+                    'draft_post_id' => (int) $existing_draft->ID,
+                    'parent_post_id' => (int) $post->ID,
+                    'preview_url' => (string) get_preview_post_link($existing_draft->ID),
+                    'edit_url' => (string) get_edit_post_link($existing_draft->ID, 'raw'),
+                    'before_excerpt' => (string) ($diff['before_excerpt'] ?? ''),
+                    'after_excerpt' => (string) ($diff['after_excerpt'] ?? ''),
+                    'block_index' => (int) ($diff['block_index'] ?? 0),
+                    'revision' => self::compute_revision((string) $existing_draft->post_content),
+                    'diff' => $diff,
+                    'idempotent_reuse' => true,
+                ];
+            }
+        }
+
         $original_content = (string) $post->post_content;
-        $patched = self::patch_content(
-            $original_content,
-            $before_excerpt,
-            $anchor_text,
-            $target_url,
-            $rel
-        );
+        $current_revision = self::compute_revision($original_content);
+        $expected_revision = isset($params['expected_revision']) && is_string($params['expected_revision'])
+            ? trim($params['expected_revision'])
+            : '';
+
+        if (in_array($operation, ['update', 'remove'], true) && $expected_revision === '') {
+            return self::error('expected_revision_required', 'expected_revision is required for link update and remove operations.');
+        }
+
+        if ($expected_revision !== '' && ! hash_equals($current_revision, $expected_revision)) {
+            return [
+                'ok' => false,
+                'code' => 'revision_conflict',
+                'message' => 'Post content changed since it was inspected. Fetch the latest document and retry.',
+                'current_revision' => $current_revision,
+            ];
+        }
+
+        $patched = self::apply_operation($original_content, $params);
 
         if (empty($patched['ok'])) {
             return $patched;
@@ -114,16 +375,16 @@ class AnchorGenius_Bridge_Block_Patcher
             : $original_content;
 
         // Verify the only difference vs the published source post (or its canonical block serialization)
-        // is our single escaped <a> insertion.
+        // is our single surgical substitution.
         $integrity_ok = self::is_exact_single_excerpt_substitution(
             $original_content,
             $patched_content,
-            (string) $patched['before_excerpt'],
+            (string) $patched['raw_before'],
             (string) $patched['after_excerpt']
         ) || ($baseline_content !== $original_content && self::is_exact_single_excerpt_substitution(
             $baseline_content,
             $patched_content,
-            (string) $patched['before_excerpt'],
+            (string) $patched['raw_before'],
             (string) $patched['after_excerpt']
         ));
 
@@ -141,21 +402,7 @@ class AnchorGenius_Bridge_Block_Patcher
             'post_author' => $service_user_id,
         ];
 
-        $suspend_kses = (function_exists('get_current_user_id') && (int) get_current_user_id() === 0)
-            && function_exists('kses_remove_filters')
-            && function_exists('kses_init_filters');
-
-        if ($suspend_kses) {
-            kses_remove_filters();
-        }
-
-        try {
-            $draft_post_id = wp_insert_post($draft_data, true);
-        } finally {
-            if ($suspend_kses) {
-                kses_init_filters();
-            }
-        }
+        $draft_post_id = self::insert_or_update_post_preserving_markup($draft_data, is_update: false);
 
         if (is_wp_error($draft_post_id) || ! is_int($draft_post_id) || $draft_post_id <= 0) {
             $message = is_wp_error($draft_post_id) ? $draft_post_id->get_error_message() : 'Could not insert draft post.';
@@ -163,16 +410,31 @@ class AnchorGenius_Bridge_Block_Patcher
             return self::error('draft_create_failed', $message);
         }
 
-        $clean_patch_id = $patch_id !== null ? sanitize_text_field($patch_id) : '';
         $diff = [
+            'operation' => $operation,
             'before_excerpt' => (string) $patched['before_excerpt'],
             'after_excerpt' => (string) $patched['after_excerpt'],
             'block_index' => (int) $patched['block_index'],
             'block_name' => (string) $patched['block_name'],
         ];
 
+        $stored_spec = [
+            'operation' => $operation,
+            'source_revision' => $current_revision,
+            'before_excerpt' => (string) ($params['before_excerpt'] ?? ''),
+            'anchor_text' => isset($params['anchor_text']) && is_string($params['anchor_text']) ? $params['anchor_text'] : null,
+            'target_url' => isset($params['target_url']) && is_string($params['target_url']) ? $params['target_url'] : null,
+            'existing_href' => isset($params['existing_href']) && is_string($params['existing_href']) ? $params['existing_href'] : null,
+            'existing_anchor' => isset($params['existing_anchor']) && is_string($params['existing_anchor']) ? $params['existing_anchor'] : null,
+            'new_anchor_text' => isset($params['new_anchor_text']) && is_string($params['new_anchor_text']) ? $params['new_anchor_text'] : null,
+            'rel' => array_key_exists('rel', $params) && is_string($params['rel']) ? $params['rel'] : null,
+            'has_rel' => array_key_exists('rel', $params) && $params['rel'] !== null,
+            'link_id' => isset($params['link_id']) && is_string($params['link_id']) ? $params['link_id'] : null,
+        ];
+
         update_post_meta($draft_post_id, self::META_SOURCE_POST, (int) $post->ID);
         update_post_meta($draft_post_id, self::META_DIFF, $diff);
+        update_post_meta($draft_post_id, self::META_PATCH_SPEC, $stored_spec);
 
         if ($clean_patch_id !== '') {
             update_post_meta($draft_post_id, self::META_PATCH_ID, $clean_patch_id);
@@ -184,7 +446,7 @@ class AnchorGenius_Bridge_Block_Patcher
             [
                 'draft_id' => $draft_post_id,
                 'patch_id' => $clean_patch_id,
-                'summary' => sprintf('Created link draft #%d for anchor "%s"', $draft_post_id, $anchor_text),
+                'summary' => sprintf('Created %s link draft #%d', $operation, $draft_post_id),
             ]
         );
 
@@ -198,32 +460,318 @@ class AnchorGenius_Bridge_Block_Patcher
             'before_excerpt' => $diff['before_excerpt'],
             'after_excerpt' => $diff['after_excerpt'],
             'block_index' => $diff['block_index'],
+            'revision' => self::compute_revision($patched_content),
             'diff' => $diff,
         ];
     }
 
     /**
-     * Patches Gutenberg block content via parse_blocks() and serialize_blocks().
+     * Applies a linked SEO Draft copy back onto its original published post inside wp-admin (Fable A2).
+     *
+     * Requires the current logged-in editor to hold `edit_post` on BOTH the draft copy and the original post.
+     * Checks whether the original post changed after the draft was created:
+     * - If untouched, applies the patch cleanly, creates a normal WordPress revision via `wp_update_post`,
+     *   deletes the temporary draft copy, and fires the signed v2 publish webhook with `patch_id`.
+     * - If another AnchorGenius draft was just applied to the same post (recorded in `_anchorgenius_last_applied_revision`),
+     *   safely re-applies this draft's surgical spec onto the live content so two patches on one post compose cleanly.
+     * - If a human edited the live post in the meantime, fails closed with `source_modified_conflict` without
+     *   overwriting newer edits.
      *
      * @return array<string, mixed>
      */
-    private static function patch_gutenberg_content(
-        string $content,
-        string $before_excerpt,
-        string $anchor_text,
-        string $after_excerpt
-    ): array {
+    public static function apply_draft_to_source(int $draft_post_id): array
+    {
+        $draft = get_post($draft_post_id);
+
+        if (! $draft instanceof WP_Post || ! in_array((string) $draft->post_status, ['draft', 'pending'], true)) {
+            return self::error('draft_not_found', 'Linked SEO draft was not found.');
+        }
+
+        $source_id = (int) get_post_meta($draft->ID, self::META_SOURCE_POST, true);
+
+        if ($source_id <= 0) {
+            return self::error('not_a_bridge_draft', 'Post is not a linked AnchorGenius draft.');
+        }
+
+        $source = get_post($source_id);
+
+        if (! $source instanceof WP_Post || ! AnchorGenius_Bridge_Auth::is_post_eligible($source)) {
+            return self::error('post_not_eligible', 'Original published post is no longer eligible.');
+        }
+
+        if (! function_exists('current_user_can') || ! current_user_can('edit_post', $source->ID) || ! current_user_can('edit_post', $draft->ID)) {
+            return self::error('forbidden', 'You do not have permission to apply changes to this post.');
+        }
+
+        $spec = get_post_meta($draft->ID, self::META_PATCH_SPEC, true);
+
+        if (! is_array($spec)) {
+            return self::error('missing_patch_spec', 'Draft is missing its surgical patch specification.');
+        }
+
+        $live_content = (string) $source->post_content;
+        $live_revision = self::compute_revision($live_content);
+        $base_revision = isset($spec['source_revision']) && is_string($spec['source_revision']) ? $spec['source_revision'] : '';
+        $last_applied_revision = (string) get_post_meta($source->ID, self::META_LAST_APPLIED_REVISION, true);
+
+        if ($base_revision === '' || ($live_revision !== $base_revision && ($last_applied_revision === '' || ! hash_equals($last_applied_revision, $live_revision)))) {
+            return [
+                'ok' => false,
+                'code' => 'source_modified_conflict',
+                'message' => 'The original post was edited after this draft was created. Review the diff and re-propose so newer edits are not overwritten.',
+                'source_revision' => $live_revision,
+                'draft_base_revision' => $base_revision,
+            ];
+        }
+
+        $apply_params = [
+            'operation' => (string) ($spec['operation'] ?? 'insert'),
+            'before_excerpt' => (string) ($spec['before_excerpt'] ?? ''),
+            'anchor_text' => $spec['anchor_text'] ?? null,
+            'target_url' => $spec['target_url'] ?? null,
+            'existing_href' => $spec['existing_href'] ?? null,
+            'existing_anchor' => $spec['existing_anchor'] ?? null,
+            'new_anchor_text' => $spec['new_anchor_text'] ?? null,
+            'link_id' => $spec['link_id'] ?? null,
+        ];
+
+        if (! empty($spec['has_rel'])) {
+            $apply_params['rel'] = $spec['rel'] ?? '';
+        }
+
+        $reapplied = self::apply_operation($live_content, $apply_params);
+
+        if (empty($reapplied['ok'])) {
+            return [
+                'ok' => false,
+                'code' => 'source_modified_conflict',
+                'message' => 'Draft patch no longer matches the live post uniquely: '.(string) ($reapplied['message'] ?? 'conflict'),
+                'reason' => (string) ($reapplied['code'] ?? 'conflict'),
+            ];
+        }
+
+        $new_content = (string) $reapplied['content'];
+        AnchorGenius_Bridge_Webhook::suppress_transition_hook(true);
+
+        try {
+            $update_result = self::insert_or_update_post_preserving_markup([
+                'ID' => (int) $source->ID,
+                'post_content' => wp_slash($new_content),
+            ], is_update: true);
+        } finally {
+            AnchorGenius_Bridge_Webhook::suppress_transition_hook(false);
+        }
+
+        if (is_wp_error($update_result) || (int) $update_result <= 0) {
+            $message = is_wp_error($update_result) ? $update_result->get_error_message() : 'Could not update original post.';
+
+            return self::error('apply_failed', $message);
+        }
+
+        $new_revision = self::compute_revision($new_content);
+        update_post_meta($source->ID, self::META_LAST_APPLIED_REVISION, $new_revision);
+
+        $patch_id = (string) get_post_meta($draft->ID, self::META_PATCH_ID, true);
+
+        // Remove the temporary draft copy so no duplicate draft lingers in wp-admin.
+        // Never write META_PATCH_ID permanently onto the live published source post (H5).
+        if (function_exists('wp_delete_post')) {
+            wp_delete_post($draft->ID, true);
+        }
+
+        AnchorGenius_Bridge_Auth::record_audit(
+            (int) $source->ID,
+            'link_applied',
+            [
+                'draft_id' => (int) $draft->ID,
+                'patch_id' => $patch_id,
+                'summary' => sprintf('Applied SEO draft #%d to original post #%d', $draft->ID, $source->ID),
+            ]
+        );
+
+        $refreshed = get_post($source->ID);
+
+        if ($refreshed instanceof WP_Post) {
+            AnchorGenius_Bridge_Webhook::send_publish_event($refreshed, $patch_id);
+        }
+
+        return [
+            'ok' => true,
+            'post_id' => (int) $source->ID,
+            'deleted_draft_id' => (int) $draft->ID,
+            'patch_id' => $patch_id !== '' ? $patch_id : null,
+            'revision' => $new_revision,
+        ];
+    }
+
+    /**
+     * Collects blocks and links from a parsed Gutenberg tree for extract_document().
+     *
+     * @param  array<int, array<string, mixed>>  $blocks
+     * @param  list<array<string, mixed>>  $out_blocks
+     * @param  list<array<string, mixed>>  $out_links
+     */
+    private static function collect_gutenberg_document(array $blocks, int &$block_index, array &$out_blocks, array &$out_links): void
+    {
+        foreach ($blocks as $block) {
+            if (! is_array($block)) {
+                continue;
+            }
+
+            $name = isset($block['blockName']) && is_string($block['blockName']) ? $block['blockName'] : null;
+
+            if ($name === null) {
+                continue;
+            }
+
+            $current_index = $block_index;
+            $block_index++;
+
+            $editable = in_array($name, self::ELIGIBLE_BLOCKS, true);
+            $inner_content = isset($block['innerContent']) && is_array($block['innerContent']) ? $block['innerContent'] : [];
+            $inner_blocks = isset($block['innerBlocks']) && is_array($block['innerBlocks']) ? $block['innerBlocks'] : [];
+
+            $html_parts = [];
+
+            foreach ($inner_content as $chunk) {
+                if (is_string($chunk) && $chunk !== '') {
+                    $html_parts[] = $chunk;
+                }
+            }
+
+            $joined_html = implode('', $html_parts);
+            $plain = self::extract_visible_text($joined_html);
+
+            if ($plain !== '' || $editable) {
+                $out_blocks[] = [
+                    'block_index' => $current_index,
+                    'block_id' => sprintf('wp_%d', $current_index),
+                    'block_type' => $name,
+                    'field' => 'post_content',
+                    'eligible' => $editable,
+                    'text' => $plain,
+                    'ineligible_reason' => $editable ? null : 'unsupported_block',
+                ];
+            }
+
+            if ($editable && $joined_html !== '') {
+                $link_ord = 0;
+
+                foreach (self::extract_links_from_chunk($joined_html, $current_index, $link_ord) as $link_item) {
+                    $out_links[] = $link_item;
+                }
+            }
+
+            if ($inner_blocks !== []) {
+                self::collect_gutenberg_document($inner_blocks, $block_index, $out_blocks, $out_links);
+            }
+        }
+    }
+
+    /**
+     * Collects blocks and links from Classic HTML for extract_document().
+     *
+     * @param  list<array<string, mixed>>  $out_blocks
+     * @param  list<array<string, mixed>>  $out_links
+     */
+    private static function collect_classic_document(string $content, array &$out_blocks, array &$out_links): void
+    {
+        $segments = self::extract_classic_prose_segments($content);
+        $by_block = [];
+
+        foreach ($segments as $segment) {
+            if (! $segment['eligible']) {
+                continue;
+            }
+
+            $idx = $segment['block_index'];
+
+            if (! isset($by_block[$idx])) {
+                $by_block[$idx] = [
+                    'block_type' => 'classic/'.$segment['tag'],
+                    'html' => '',
+                ];
+            }
+
+            $by_block[$idx]['html'] .= $segment['html'];
+        }
+
+        foreach ($by_block as $idx => $entry) {
+            $plain = self::extract_visible_text($entry['html']);
+            $out_blocks[] = [
+                'block_index' => (int) $idx,
+                'block_id' => sprintf('wp_%d', (int) $idx),
+                'block_type' => $entry['block_type'],
+                'field' => 'post_content',
+                'eligible' => true,
+                'text' => $plain,
+                'ineligible_reason' => null,
+            ];
+
+            $link_ord = 0;
+
+            foreach (self::extract_links_from_chunk($entry['html'], (int) $idx, $link_ord) as $link_item) {
+                $out_links[] = $link_item;
+            }
+        }
+    }
+
+    /**
+     * Extracts structured links from a single prose HTML chunk.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private static function extract_links_from_chunk(string $html, int $block_index, int &$link_ord): array
+    {
+        $parsed_links = self::find_links_in_chunk($html);
+        $plain_block = self::extract_visible_text($html);
+        $items = [];
+
+        foreach ($parsed_links as $link) {
+            $occ = $link_ord;
+            $link_id = sprintf('lnk_%d_%d', $block_index, $link_ord++);
+            $items[] = [
+                'link_id' => $link_id,
+                'block_index' => $block_index,
+                'block_id' => sprintf('wp_%d', $block_index),
+                'field' => 'post_content',
+                'href' => $link['href'],
+                'anchor_text' => $link['anchor_text'],
+                'rel' => $link['rel'],
+                'context_excerpt' => function_exists('mb_substr') ? mb_substr($plain_block, 0, 280, 'UTF-8') : substr($plain_block, 0, 280),
+                'occurrence' => $occ,
+                'editable' => $link['editable'],
+                'supports_rel' => true,
+            ];
+        }
+
+        return $items;
+    }
+
+    /**
+     * Applies insert, update, or remove to Gutenberg block content via parse_blocks() / serialize_blocks().
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    private static function apply_gutenberg_operation(string $content, string $operation, array $params): array
+    {
         $blocks = parse_blocks($content);
         $block_index = 0;
         $state = [
             'matches' => [],
             'linked' => false,
             'unsupported' => false,
+            'link_not_found' => false,
+            'link_ambiguous' => false,
+            'anchor_ambiguous' => false,
+            'anchor_not_in_excerpt' => false,
+            'image_link' => false,
         ];
 
-        self::scan_block_tree($blocks, [], $block_index, $before_excerpt, $anchor_text, $state);
+        self::scan_block_tree($blocks, [], $block_index, $operation, $params, $state);
 
-        $decision = self::evaluate_scan_state($state);
+        $decision = self::evaluate_scan_state($state, $operation);
 
         if ($decision !== true) {
             return $decision;
@@ -235,8 +783,8 @@ class AnchorGenius_Bridge_Block_Patcher
             $match['path'],
             $match['chunk_index'],
             $match['offset'],
-            strlen($before_excerpt),
-            $after_excerpt
+            $match['raw_length'],
+            $match['after_excerpt']
         );
 
         $serialized = serialize_blocks($blocks);
@@ -244,11 +792,13 @@ class AnchorGenius_Bridge_Block_Patcher
         return [
             'ok' => true,
             'content' => $serialized,
-            'before_excerpt' => $before_excerpt,
-            'after_excerpt' => $after_excerpt,
+            'raw_before' => $match['raw_before'],
+            'before_excerpt' => (string) $params['before_excerpt'],
+            'after_excerpt' => $match['after_excerpt'],
             'block_index' => $match['block_index'],
             'block_name' => $match['block_name'],
             'mode' => 'blocks',
+            'revision' => self::compute_revision($serialized),
         ];
     }
 
@@ -257,16 +807,19 @@ class AnchorGenius_Bridge_Block_Patcher
      *
      * @param  array<int, array<string, mixed>>  $blocks
      * @param  list<int>  $path
+     * @param  array<string, mixed>  $params
      * @param  array<string, mixed>  $state
      */
     private static function scan_block_tree(
         array $blocks,
         array $path,
         int &$block_index,
-        string $before_excerpt,
-        string $anchor_text,
+        string $operation,
+        array $params,
         array &$state
     ): void {
+        $before_excerpt = (string) ($params['before_excerpt'] ?? '');
+
         foreach ($blocks as $idx => $block) {
             if (! is_array($block)) {
                 continue;
@@ -286,29 +839,32 @@ class AnchorGenius_Bridge_Block_Patcher
             $inner_blocks = isset($block['innerBlocks']) && is_array($block['innerBlocks']) ? $block['innerBlocks'] : [];
 
             if (in_array($name, self::ELIGIBLE_BLOCKS, true)) {
+                $link_ord = 0;
+
                 foreach ($inner_content as $chunk_index => $chunk) {
                     if (! is_string($chunk) || $chunk === '') {
                         continue;
                     }
 
-                    $scan = self::scan_prose_chunk($chunk, $before_excerpt, $anchor_text);
+                    $scan = self::scan_prose_chunk_operation($chunk, $current_block_index, $link_ord, $operation, $params);
 
-                    foreach ($scan['offsets'] as $offset) {
+                    foreach ($scan['matches'] as $match) {
                         $state['matches'][] = [
                             'path' => $current_path,
                             'chunk_index' => (int) $chunk_index,
-                            'offset' => $offset,
+                            'offset' => $match['offset'],
+                            'raw_length' => $match['raw_length'],
+                            'raw_before' => $match['raw_before'],
+                            'after_excerpt' => $match['after_excerpt'],
                             'block_index' => $current_block_index,
                             'block_name' => $name,
                         ];
                     }
 
-                    if ($scan['linked']) {
-                        $state['linked'] = true;
-                    }
-
-                    if ($scan['shortcode']) {
-                        $state['unsupported'] = true;
+                    foreach (['linked', 'unsupported', 'link_not_found', 'link_ambiguous', 'anchor_ambiguous', 'anchor_not_in_excerpt', 'image_link'] as $flag) {
+                        if (! empty($scan[$flag])) {
+                            $state[$flag] = true;
+                        }
                     }
                 }
             } else {
@@ -324,9 +880,749 @@ class AnchorGenius_Bridge_Block_Patcher
             }
 
             if ($inner_blocks !== []) {
-                self::scan_block_tree($inner_blocks, $current_path, $block_index, $before_excerpt, $anchor_text, $state);
+                self::scan_block_tree($inner_blocks, $current_path, $block_index, $operation, $params, $state);
             }
         }
+    }
+
+    /**
+     * Applies insert, update, or remove to Classic Editor HTML content using a nesting-aware balanced scanner.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    private static function apply_classic_operation(string $content, string $operation, array $params): array
+    {
+        $before_excerpt = (string) ($params['before_excerpt'] ?? '');
+        $state = [
+            'matches' => [],
+            'linked' => false,
+            'unsupported' => false,
+            'link_not_found' => false,
+            'link_ambiguous' => false,
+            'anchor_ambiguous' => false,
+            'anchor_not_in_excerpt' => false,
+            'image_link' => false,
+        ];
+
+        $segments = self::extract_classic_prose_segments($content);
+        $ineligible_parts = [];
+        $link_ord_by_block = [];
+
+        foreach ($segments as $segment) {
+            if (! $segment['eligible']) {
+                $ineligible_parts[] = $segment['html'];
+
+                continue;
+            }
+
+            $blk = $segment['block_index'];
+            $link_ord_by_block[$blk] = $link_ord_by_block[$blk] ?? 0;
+
+            $scan = self::scan_prose_chunk_operation($segment['html'], $blk, $link_ord_by_block[$blk], $operation, $params);
+
+            foreach ($scan['matches'] as $match) {
+                $state['matches'][] = [
+                    'offset' => $segment['offset'] + $match['offset'],
+                    'raw_length' => $match['raw_length'],
+                    'raw_before' => $match['raw_before'],
+                    'after_excerpt' => $match['after_excerpt'],
+                    'block_index' => $blk,
+                    'block_name' => 'classic/'.$segment['tag'],
+                ];
+            }
+
+            foreach (['linked', 'unsupported', 'link_not_found', 'link_ambiguous', 'anchor_ambiguous', 'anchor_not_in_excerpt', 'image_link'] as $flag) {
+                if (! empty($scan[$flag])) {
+                    $state[$flag] = true;
+                }
+            }
+        }
+
+        if ($state['matches'] === [] && ! $state['linked'] && ! $state['unsupported'] && ! $state['image_link']) {
+            $ineligible_html = implode("\n", $ineligible_parts);
+
+            if ($ineligible_html !== '' && self::contains_in_ineligible_html($ineligible_html, $before_excerpt)) {
+                $state['unsupported'] = true;
+            }
+        }
+
+        $decision = self::evaluate_scan_state($state, $operation);
+
+        if ($decision !== true) {
+            return $decision;
+        }
+
+        $match = $state['matches'][0];
+        $updated = substr_replace($content, $match['after_excerpt'], $match['offset'], $match['raw_length']);
+
+        return [
+            'ok' => true,
+            'content' => $updated,
+            'raw_before' => $match['raw_before'],
+            'before_excerpt' => $before_excerpt,
+            'after_excerpt' => $match['after_excerpt'],
+            'block_index' => $match['block_index'],
+            'block_name' => $match['block_name'],
+            'mode' => 'classic',
+            'revision' => self::compute_revision($updated),
+        ];
+    }
+
+    /**
+     * Scans a single prose HTML chunk for insert, update, or remove using visible-text offset mapping.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    private static function scan_prose_chunk_operation(
+        string $html,
+        int $block_index,
+        int &$link_ord,
+        string $operation,
+        array $params
+    ): array {
+        $result = [
+            'matches' => [],
+            'linked' => false,
+            'unsupported' => false,
+            'link_not_found' => false,
+            'link_ambiguous' => false,
+            'anchor_ambiguous' => false,
+            'anchor_not_in_excerpt' => false,
+            'image_link' => false,
+        ];
+
+        $before_excerpt = (string) ($params['before_excerpt'] ?? '');
+        $tokens = self::tokenize_prose($html);
+
+        // Check shortcodes and protected inline tags (<code>, <script>, etc.) first for diagnostics.
+        $norm_excerpt = self::normalize_visible_text($before_excerpt);
+
+        foreach ($tokens as $token) {
+            if ($token['type'] === 'shortcode' || $token['type'] === 'protected') {
+                $tok_norm = self::normalize_visible_text($token['text']);
+
+                if ($norm_excerpt !== '' && ($tok_norm !== '' && strpos($tok_norm, $norm_excerpt) !== false || strpos($token['text'], $before_excerpt) !== false)) {
+                    $result['unsupported'] = true;
+                }
+            }
+        }
+
+        // Build visible-text projection with raw byte ranges for every eligible/linked text run.
+        $vis_map = self::build_visible_text_map($tokens);
+
+        if ($operation === 'insert') {
+            $anchor_text = (string) $params['anchor_text'];
+            $safe_url = (string) self::sanitize_target_url((string) $params['target_url']);
+            $rel = isset($params['rel']) && is_string($params['rel']) ? $params['rel'] : null;
+
+            $hits = self::find_visible_excerpt_spans($vis_map, $before_excerpt);
+
+            foreach ($hits as $hit) {
+                if ($hit['touches_protected']) {
+                    $result['unsupported'] = true;
+
+                    continue;
+                }
+
+                if ($hit['touches_linked']) {
+                    $result['linked'] = true;
+
+                    continue;
+                }
+
+                $raw_slice = substr($html, $hit['raw_start'], $hit['raw_end'] - $hit['raw_start']);
+                $inner_map = self::build_visible_text_map(self::tokenize_prose($raw_slice));
+                $anchor_hits = self::find_visible_excerpt_spans($inner_map, $anchor_text);
+
+                if (count($anchor_hits) === 0) {
+                    $result['anchor_not_in_excerpt'] = true;
+
+                    continue;
+                }
+
+                if (count($anchor_hits) > 1) {
+                    $result['anchor_ambiguous'] = true;
+
+                    continue;
+                }
+
+                $ah = $anchor_hits[0];
+
+                if ($ah['touches_linked']) {
+                    $result['linked'] = true;
+
+                    continue;
+                }
+
+                if ($ah['touches_protected']) {
+                    $result['unsupported'] = true;
+
+                    continue;
+                }
+
+                // Refuse if the anchor slice crosses an unmatched inline HTML tag boundary.
+                $raw_anchor_slice = substr($raw_slice, $ah['raw_start'], $ah['raw_end'] - $ah['raw_start']);
+
+                if (self::has_unbalanced_tags($raw_anchor_slice)) {
+                    $result['unsupported'] = true;
+
+                    continue;
+                }
+
+                $anchor_html = self::build_anchor_html_with_raw_inner($raw_anchor_slice, $safe_url, $rel);
+                $after_excerpt = substr_replace($raw_slice, $anchor_html, $ah['raw_start'], $ah['raw_end'] - $ah['raw_start']);
+
+                $result['matches'][] = [
+                    'offset' => $hit['raw_start'],
+                    'raw_length' => $hit['raw_end'] - $hit['raw_start'],
+                    'raw_before' => $raw_slice,
+                    'after_excerpt' => $after_excerpt,
+                ];
+            }
+
+            return $result;
+        }
+
+        // Update or Remove operation: enumerate links inside this chunk with stable link_ids.
+        $chunk_links = self::find_links_in_chunk($html);
+        $annotated_links = [];
+
+        foreach ($chunk_links as $lnk) {
+            $lnk['link_id'] = sprintf('lnk_%d_%d', $block_index, $link_ord++);
+            $annotated_links[] = $lnk;
+        }
+
+        $hits = self::find_visible_excerpt_spans($vis_map, $before_excerpt);
+
+        // Also allow raw excerpt match when caller supplied exact HTML excerpt containing <a ...>.
+        if ($hits === [] && strpos($before_excerpt, '<a') !== false) {
+            foreach (self::find_all_positions($html, $before_excerpt) as $pos) {
+                $hits[] = [
+                    'raw_start' => $pos,
+                    'raw_end' => $pos + strlen($before_excerpt),
+                    'touches_linked' => true,
+                    'touches_protected' => false,
+                ];
+            }
+        }
+
+        $target_link_id = isset($params['link_id']) && is_string($params['link_id']) && trim($params['link_id']) !== ''
+            ? trim($params['link_id'])
+            : null;
+        $existing_href = isset($params['existing_href']) && is_string($params['existing_href']) && trim($params['existing_href']) !== ''
+            ? trim($params['existing_href'])
+            : null;
+        $existing_anchor = isset($params['existing_anchor']) && is_string($params['existing_anchor']) && trim($params['existing_anchor']) !== ''
+            ? self::normalize_visible_text($params['existing_anchor'])
+            : null;
+
+        foreach ($hits as $hit) {
+            if ($hit['touches_protected']) {
+                $result['unsupported'] = true;
+
+                continue;
+            }
+
+            // Expand raw bounds slightly if the visible text hit starts/ends inside an <a> tag's inner text
+            // so the enclosing <a ...>...</a> tag is included in the replaced excerpt.
+            $raw_start = $hit['raw_start'];
+            $raw_end = $hit['raw_end'];
+            $candidates = [];
+
+            foreach ($annotated_links as $lnk) {
+                $overlaps = $lnk['raw_start'] < $raw_end && $lnk['raw_end'] > $raw_start;
+
+                if (! $overlaps) {
+                    continue;
+                }
+
+                if ($target_link_id !== null && $lnk['link_id'] !== $target_link_id) {
+                    continue;
+                }
+
+                if ($existing_href !== null && ! self::hrefs_match($lnk['href'], $existing_href)) {
+                    continue;
+                }
+
+                if ($existing_anchor !== null && self::normalize_visible_text($lnk['anchor_text']) !== $existing_anchor) {
+                    continue;
+                }
+
+                $candidates[] = $lnk;
+            }
+
+            if ($candidates === []) {
+                $result['link_not_found'] = true;
+
+                continue;
+            }
+
+            if (count($candidates) > 1) {
+                $result['link_ambiguous'] = true;
+
+                continue;
+            }
+
+            $chosen = $candidates[0];
+
+            if (! $chosen['editable']) {
+                $result['image_link'] = true;
+
+                continue;
+            }
+
+            $slice_start = min($raw_start, $chosen['raw_start']);
+            $slice_end = max($raw_end, $chosen['raw_end']);
+            $raw_slice = substr($html, $slice_start, $slice_end - $slice_start);
+            $rel_offset = $chosen['raw_start'] - $slice_start;
+            $rel_length = $chosen['raw_end'] - $chosen['raw_start'];
+
+            if ($operation === 'remove') {
+                $replacement_link = $chosen['inner_html'];
+            } else {
+                $new_href = isset($params['target_url']) && is_string($params['target_url']) && trim($params['target_url']) !== ''
+                    ? (string) self::sanitize_target_url($params['target_url'])
+                    : null;
+                $new_anchor = isset($params['new_anchor_text']) && is_string($params['new_anchor_text']) && trim($params['new_anchor_text']) !== ''
+                    ? $params['new_anchor_text']
+                    : null;
+                $has_rel = array_key_exists('rel', $params) && $params['rel'] !== null;
+                $new_rel = $has_rel ? (is_string($params['rel']) ? $params['rel'] : '') : null;
+
+                $replacement_link = self::rewrite_anchor_tag($chosen, $new_href, $new_anchor, $has_rel, $new_rel);
+            }
+
+            $after_excerpt = substr_replace($raw_slice, $replacement_link, $rel_offset, $rel_length);
+
+            $result['matches'][] = [
+                'offset' => $slice_start,
+                'raw_length' => $slice_end - $slice_start,
+                'raw_before' => $raw_slice,
+                'after_excerpt' => $after_excerpt,
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Finds all `<a ...>...</a>` elements in a prose chunk with quote-aware tag parsing.
+     *
+     * @return list<array{raw_start: int, raw_end: int, open_tag: string, inner_html: string, href: string, rel: ?string, anchor_text: string, editable: bool}>
+     */
+    private static function find_links_in_chunk(string $html): array
+    {
+        $links = [];
+        $len = strlen($html);
+        $cursor = 0;
+        $open_pattern = '/<a\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>/i';
+
+        while ($cursor < $len && preg_match($open_pattern, $html, $m, PREG_OFFSET_CAPTURE, $cursor) === 1) {
+            $open_tag = $m[0][0];
+            $start = (int) $m[0][1];
+            $attr_str = $m[1][0];
+            $after_open = $start + strlen($open_tag);
+
+            if (preg_match('/<\/a\s*>/i', $html, $close_m, PREG_OFFSET_CAPTURE, $after_open) !== 1) {
+                $cursor = $after_open;
+
+                continue;
+            }
+
+            $close_pos = (int) $close_m[0][1];
+            $end = $close_pos + strlen($close_m[0][0]);
+            $inner_html = substr($html, $after_open, $close_pos - $after_open);
+
+            $href = self::extract_html_attribute($attr_str, 'href');
+            $rel = self::extract_html_attribute($attr_str, 'rel');
+            $anchor_text = self::extract_visible_text($inner_html);
+
+            // Refuse image-only / media / interactive links from automated text updates or unlinking.
+            $has_non_text_media = preg_match('/<(?:img|picture|svg|video|audio|iframe|figure|button)\b/i', $inner_html) === 1;
+            $editable = ! $has_non_text_media && $anchor_text !== '';
+
+            $links[] = [
+                'raw_start' => $start,
+                'raw_end' => $end,
+                'open_tag' => $open_tag,
+                'inner_html' => $inner_html,
+                'href' => html_entity_decode((string) ($href ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8'),
+                'rel' => $rel !== null && trim($rel) !== '' ? trim($rel) : null,
+                'anchor_text' => $anchor_text,
+                'editable' => $editable,
+            ];
+
+            $cursor = $end;
+        }
+
+        return $links;
+    }
+
+    /**
+     * Rewrites href, rel, and/or inner text of an existing `<a>` element while preserving unrelated attributes.
+     *
+     * @param  array{open_tag: string, inner_html: string}  $link
+     */
+    private static function rewrite_anchor_tag(
+        array $link,
+        ?string $new_href,
+        ?string $new_anchor,
+        bool $has_rel,
+        ?string $new_rel
+    ): string {
+        $open_tag = $link['open_tag'];
+
+        if ($new_href !== null) {
+            if (preg_match('/\bhref\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', $open_tag) === 1) {
+                $open_tag = (string) preg_replace(
+                    '/\bhref\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i',
+                    'href="'.$new_href.'"',
+                    $open_tag,
+                    1
+                );
+            } else {
+                $open_tag = substr($open_tag, 0, -1).' href="'.$new_href.'">';
+            }
+        }
+
+        if ($has_rel) {
+            $clean_rel = self::sanitize_rel((string) ($new_rel ?? ''));
+
+            if ($clean_rel === '') {
+                $open_tag = (string) preg_replace('/\s*\brel\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', $open_tag);
+            } else {
+                $escaped_rel = function_exists('esc_attr')
+                    ? esc_attr($clean_rel)
+                    : htmlspecialchars($clean_rel, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
+                if (preg_match('/\brel\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', $open_tag) === 1) {
+                    $open_tag = (string) preg_replace(
+                        '/\brel\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i',
+                        'rel="'.$escaped_rel.'"',
+                        $open_tag,
+                        1
+                    );
+                } else {
+                    $open_tag = substr($open_tag, 0, -1).' rel="'.$escaped_rel.'">';
+                }
+            }
+        }
+
+        $inner = $link['inner_html'];
+
+        if ($new_anchor !== null) {
+            $inner = function_exists('esc_html')
+                ? esc_html($new_anchor)
+                : htmlspecialchars($new_anchor, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        }
+
+        return $open_tag.$inner.'</a>';
+    }
+
+    /**
+     * Extracts a single attribute value from an HTML opening tag's attribute substring.
+     */
+    private static function extract_html_attribute(string $attr_str, string $name): ?string
+    {
+        $pattern = '/\b'.preg_quote($name, '/').'\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))/i';
+
+        if (preg_match($pattern, $attr_str, $m) !== 1) {
+            return null;
+        }
+
+        if ($m[1] !== '') {
+            return $m[1];
+        }
+
+        if (isset($m[2]) && $m[2] !== '') {
+            return $m[2];
+        }
+
+        return $m[3] ?? '';
+    }
+
+    /**
+     * Compares two link href strings tolerating decoded entities and trailing slash normalization on identical paths.
+     */
+    private static function hrefs_match(string $actual, string $expected): bool
+    {
+        $a = trim($actual);
+        $e = trim($expected);
+
+        if ($a === $e) {
+            return true;
+        }
+
+        return rtrim($a, '/') === rtrim($e, '/');
+    }
+
+    /**
+     * Builds a normalized visible-text string plus per-character raw byte offset map from prose tokens.
+     *
+     * @param  list<array{type: string, text: string, offset: int}>  $tokens
+     * @return array{norm: string, starts: list<int>, ends: list<int>, linked: list<bool>, protected: list<bool>}
+     */
+    private static function build_visible_text_map(array $tokens): array
+    {
+        $norm = '';
+        $starts = [];
+        $ends = [];
+        $linked = [];
+        $protected = [];
+        $prev_space = true;
+
+        foreach ($tokens as $token) {
+            if ($token['type'] === 'tag') {
+                if (preg_match('/^<br\b/i', $token['text']) === 1 && ! $prev_space) {
+                    $norm .= ' ';
+                    $starts[] = $token['offset'];
+                    $ends[] = $token['offset'] + strlen($token['text']);
+                    $linked[] = false;
+                    $protected[] = false;
+                    $prev_space = true;
+                }
+
+                continue;
+            }
+
+            if ($token['type'] === 'shortcode') {
+                // Shortcodes break eligible continuity; emit a sentinel space marked protected.
+                if (! $prev_space) {
+                    $norm .= ' ';
+                    $starts[] = $token['offset'];
+                    $ends[] = $token['offset'] + strlen($token['text']);
+                    $linked[] = false;
+                    $protected[] = true;
+                    $prev_space = true;
+                }
+
+                continue;
+            }
+
+            $is_linked = $token['type'] === 'linked';
+            $is_protected = $token['type'] === 'protected';
+            $text = $token['text'];
+            $base_offset = $token['offset'];
+            $len = strlen($text);
+            $i = 0;
+
+            while ($i < $len) {
+                $unit_start = $base_offset + $i;
+
+                // Decode HTML entity atomically so its raw range covers the full `&...;` sequence.
+                if ($text[$i] === '&' && preg_match('/^&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]{1,31});/', substr($text, $i, 40), $em) === 1) {
+                    $raw_unit = $em[0];
+                    $unit_len = strlen($raw_unit);
+                    $decoded = html_entity_decode($raw_unit, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                } else {
+                    // Read one UTF-8 character.
+                    $byte = ord($text[$i]);
+
+                    if ($byte < 0x80) {
+                        $unit_len = 1;
+                    } elseif (($byte & 0xE0) === 0xC0) {
+                        $unit_len = 2;
+                    } elseif (($byte & 0xF0) === 0xE0) {
+                        $unit_len = 3;
+                    } elseif (($byte & 0xF8) === 0xF0) {
+                        $unit_len = 4;
+                    } else {
+                        $unit_len = 1;
+                    }
+
+                    $raw_unit = substr($text, $i, $unit_len);
+                    $decoded = $raw_unit;
+                }
+
+                $unit_end = $unit_start + $unit_len;
+                $i += $unit_len;
+
+                $normalized = self::normalize_char_unit($decoded);
+
+                if ($normalized === ' ') {
+                    if ($prev_space) {
+                        continue;
+                    }
+
+                    $norm .= ' ';
+                    $starts[] = $unit_start;
+                    $ends[] = $unit_end;
+                    $linked[] = $is_linked;
+                    $protected[] = $is_protected;
+                    $prev_space = true;
+
+                    continue;
+                }
+
+                $norm_len = strlen($normalized);
+
+                for ($b = 0; $b < $norm_len; $b++) {
+                    $norm .= $normalized[$b];
+                    $starts[] = $unit_start;
+                    $ends[] = $unit_end;
+                    $linked[] = $is_linked;
+                    $protected[] = $is_protected;
+                }
+
+                $prev_space = false;
+            }
+        }
+
+        // Trim trailing normalized space.
+        $total = strlen($norm);
+
+        while ($total > 0 && $norm[$total - 1] === ' ') {
+            $norm = substr($norm, 0, -1);
+            array_pop($starts);
+            array_pop($ends);
+            array_pop($linked);
+            array_pop($protected);
+            $total--;
+        }
+
+        return [
+            'norm' => $norm,
+            'starts' => $starts,
+            'ends' => $ends,
+            'linked' => $linked,
+            'protected' => $protected,
+        ];
+    }
+
+    /**
+     * Finds all occurrences of $needle inside a visible-text map and returns exact raw byte ranges.
+     *
+     * @param  array{norm: string, starts: list<int>, ends: list<int>, linked: list<bool>, protected: list<bool>}  $map
+     * @return list<array{raw_start: int, raw_end: int, touches_linked: bool, touches_protected: bool}>
+     */
+    private static function find_visible_excerpt_spans(array $map, string $needle): array
+    {
+        $norm_needle = self::normalize_visible_text($needle);
+
+        if ($norm_needle === '' || $map['norm'] === '') {
+            return [];
+        }
+
+        $hits = [];
+        $needle_len = strlen($norm_needle);
+        $offset = 0;
+
+        while (false !== ($pos = strpos($map['norm'], $norm_needle, $offset))) {
+            $end_idx = $pos + $needle_len - 1;
+
+            if (! isset($map['starts'][$pos], $map['ends'][$end_idx])) {
+                break;
+            }
+
+            $touches_linked = false;
+            $touches_protected = false;
+
+            for ($k = $pos; $k <= $end_idx; $k++) {
+                if (! empty($map['linked'][$k])) {
+                    $touches_linked = true;
+                }
+
+                if (! empty($map['protected'][$k])) {
+                    $touches_protected = true;
+                }
+            }
+
+            $hits[] = [
+                'raw_start' => $map['starts'][$pos],
+                'raw_end' => $map['ends'][$end_idx],
+                'touches_linked' => $touches_linked,
+                'touches_protected' => $touches_protected,
+            ];
+
+            $offset = $pos + 1;
+        }
+
+        return $hits;
+    }
+
+    /**
+     * Normalizes a single decoded character or entity for visible-text matching.
+     */
+    private static function normalize_char_unit(string $ch): string
+    {
+        // Smart quotes & apostrophes.
+        if ($ch === "\u{2018}" || $ch === "\u{2019}" || $ch === "\u{2032}") {
+            return "'";
+        }
+
+        if ($ch === "\u{201C}" || $ch === "\u{201D}" || $ch === "\u{2033}") {
+            return '"';
+        }
+
+        // Any ASCII whitespace or NBSP / Unicode spaces collapse to single ASCII space.
+        if (preg_match('/^[\s\x{00A0}\x{2000}-\x{200B}\x{202F}\x{205F}\x{3000}]+$/u', $ch) === 1) {
+            return ' ';
+        }
+
+        return $ch;
+    }
+
+    /**
+     * Normalizes a plain or lightly formatted string for visible-text matching.
+     */
+    public static function normalize_visible_text(string $text): string
+    {
+        $decoded = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $decoded = str_replace(["\u{2018}", "\u{2019}", "\u{2032}"], "'", $decoded);
+        $decoded = str_replace(["\u{201C}", "\u{201D}", "\u{2033}"], '"', $decoded);
+        $collapsed = preg_replace('/[\s\x{00A0}\x{2000}-\x{200B}\x{202F}\x{205F}\x{3000}]+/u', ' ', $decoded);
+
+        return trim(is_string($collapsed) ? $collapsed : $decoded);
+    }
+
+    /**
+     * Extracts clean visible text from an HTML snippet (excluding HTML comments and shortcodes).
+     */
+    private static function extract_visible_text(string $html): string
+    {
+        $no_comments = preg_replace('/<!--.*?-->/s', '', $html);
+        $plain = strip_tags(is_string($no_comments) ? $no_comments : $html);
+
+        return self::normalize_visible_text($plain);
+    }
+
+    /**
+     * Checks whether a raw inline HTML slice contains unbalanced opening/closing tags.
+     */
+    private static function has_unbalanced_tags(string $slice): bool
+    {
+        if (strpos($slice, '<') === false) {
+            return false;
+        }
+
+        $stack = [];
+        $void_tags = ['br', 'img', 'hr', 'wbr', 'input', 'meta', 'link'];
+
+        if (preg_match_all('/<(\/?)([a-zA-Z][a-zA-Z0-9]*)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*(\/?)>/s', $slice, $matches, PREG_SET_ORDER) === false) {
+            return false;
+        }
+
+        foreach ($matches as $m) {
+            $is_closing = $m[1] === '/';
+            $tag = strtolower($m[2]);
+            $self_closing = $m[3] === '/' || in_array($tag, $void_tags, true);
+
+            if ($self_closing) {
+                continue;
+            }
+
+            if (! $is_closing) {
+                $stack[] = $tag;
+            } else {
+                if ($stack === [] || array_pop($stack) !== $tag) {
+                    return true;
+                }
+            }
+        }
+
+        return $stack !== [];
     }
 
     /**
@@ -365,6 +1661,7 @@ class AnchorGenius_Bridge_Block_Patcher
         $blocks[$head]['innerContent'][$chunk_index] = substr_replace($chunk, $replacement, $offset, $length);
 
         $html_parts = [];
+
         foreach ($blocks[$head]['innerContent'] as $part) {
             if (is_string($part)) {
                 $html_parts[] = $part;
@@ -372,80 +1669,6 @@ class AnchorGenius_Bridge_Block_Patcher
         }
 
         $blocks[$head]['innerHTML'] = implode('', $html_parts);
-    }
-
-    /**
-     * Patches Classic Editor HTML content using a nesting-aware balanced tag scanner
-     * so nested <li> elements never mismatch or double-count.
-     *
-     * @return array<string, mixed>
-     */
-    private static function patch_classic_html(
-        string $content,
-        string $before_excerpt,
-        string $anchor_text,
-        string $after_excerpt
-    ): array {
-        $state = [
-            'matches' => [],
-            'linked' => false,
-            'unsupported' => false,
-        ];
-
-        $segments = self::extract_classic_prose_segments($content);
-        $ineligible_parts = [];
-
-        foreach ($segments as $segment) {
-            if (! $segment['eligible']) {
-                $ineligible_parts[] = $segment['html'];
-
-                continue;
-            }
-
-            $scan = self::scan_prose_chunk($segment['html'], $before_excerpt, $anchor_text);
-
-            foreach ($scan['offsets'] as $offset) {
-                $state['matches'][] = [
-                    'offset' => $segment['offset'] + $offset,
-                    'block_index' => $segment['block_index'],
-                    'block_name' => 'classic/'.$segment['tag'],
-                ];
-            }
-
-            if ($scan['linked']) {
-                $state['linked'] = true;
-            }
-
-            if ($scan['shortcode']) {
-                $state['unsupported'] = true;
-            }
-        }
-
-        if ($state['matches'] === [] && ! $state['linked'] && ! $state['unsupported']) {
-            $ineligible_html = implode("\n", $ineligible_parts);
-            if ($ineligible_html !== '' && self::contains_in_ineligible_html($ineligible_html, $before_excerpt)) {
-                $state['unsupported'] = true;
-            }
-        }
-
-        $decision = self::evaluate_scan_state($state);
-
-        if ($decision !== true) {
-            return $decision;
-        }
-
-        $match = $state['matches'][0];
-        $updated = substr_replace($content, $after_excerpt, $match['offset'], strlen($before_excerpt));
-
-        return [
-            'ok' => true,
-            'content' => $updated,
-            'before_excerpt' => $before_excerpt,
-            'after_excerpt' => $after_excerpt,
-            'block_index' => $match['block_index'],
-            'block_name' => $match['block_name'],
-            'mode' => 'classic',
-        ];
     }
 
     /**
@@ -497,7 +1720,8 @@ class AnchorGenius_Bridge_Block_Patcher
             return ['eligible' => true, 'tag' => $top['tag'], 'block_index' => $top['block_index']];
         };
 
-        $pattern = '/<!--.*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>/s';
+        // Quote-aware tag pattern so attributes containing '>' do not terminate the tag early.
+        $pattern = '/<!--.*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9]*)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>/s';
 
         while ($cursor < $length && preg_match($pattern, $content, $m, PREG_OFFSET_CAPTURE, $cursor) === 1) {
             $full = $m[0][0];
@@ -523,7 +1747,6 @@ class AnchorGenius_Bridge_Block_Patcher
                 continue;
             }
 
-            // Flush text before the structural/protected tag.
             $flush($pos);
 
             if ($is_protected_tag) {
@@ -534,7 +1757,6 @@ class AnchorGenius_Bridge_Block_Patcher
                 }
             } elseif ($is_boundary_tag) {
                 if ($is_closing) {
-                    // Pop matching container on stack (tolerating unclosed inline/nested containers safely).
                     for ($i = count($stack) - 1; $i >= 0; $i--) {
                         if ($stack[$i]['tag'] === $tag) {
                             array_splice($stack, $i);
@@ -548,7 +1770,6 @@ class AnchorGenius_Bridge_Block_Patcher
                 }
             }
 
-            // Emit the tag itself as ineligible structural markup, then start new segment after it.
             $segments[] = [
                 'eligible' => false,
                 'tag' => '',
@@ -567,77 +1788,7 @@ class AnchorGenius_Bridge_Block_Patcher
     }
 
     /**
-     * Scans a prose HTML chunk for eligible matches, existing links, and shortcodes.
-     *
-     * @return array{offsets: list<int>, linked: bool, shortcode: bool}
-     */
-    private static function scan_prose_chunk(string $html, string $before_excerpt, string $anchor_text): array
-    {
-        $tokens = self::tokenize_prose($html);
-        $offsets = [];
-        $shortcode = false;
-
-        $visible_text = '';
-        $linked_spans = [];
-
-        foreach ($tokens as $token) {
-            if ($token['type'] === 'eligible') {
-                $positions = self::find_all_positions($token['text'], $before_excerpt);
-                foreach ($positions as $pos) {
-                    $offsets[] = $token['offset'] + $pos;
-                }
-
-                $visible_text .= $token['text'];
-            } elseif ($token['type'] === 'linked') {
-                $start = strlen($visible_text);
-                $visible_text .= $token['text'];
-                $linked_spans[] = [$start, strlen($visible_text)];
-            } elseif ($token['type'] === 'protected') {
-                if (strpos($token['text'], $before_excerpt) !== false) {
-                    $shortcode = true;
-                }
-
-                $visible_text .= $token['text'];
-            } elseif ($token['type'] === 'shortcode') {
-                if (strpos($token['text'], $before_excerpt) !== false) {
-                    $shortcode = true;
-                }
-            }
-        }
-
-        $linked = false;
-
-        if ($linked_spans !== []) {
-            $visible_positions = self::find_all_positions($visible_text, $before_excerpt);
-            $anchor_rel_offset = strpos($before_excerpt, $anchor_text);
-
-            foreach ($visible_positions as $vis_pos) {
-                $excerpt_start = $vis_pos;
-                $excerpt_end = $vis_pos + strlen($before_excerpt);
-                $anchor_start = $anchor_rel_offset !== false ? $vis_pos + $anchor_rel_offset : $excerpt_start;
-                $anchor_end = $anchor_start + strlen($anchor_text);
-
-                foreach ($linked_spans as $span) {
-                    $overlaps_anchor = $anchor_start < $span[1] && $anchor_end > $span[0];
-                    $overlaps_excerpt = $excerpt_start < $span[1] && $excerpt_end > $span[0];
-
-                    if ($overlaps_anchor || $overlaps_excerpt) {
-                        $linked = true;
-                        break 2;
-                    }
-                }
-            }
-        }
-
-        return [
-            'offsets' => $offsets,
-            'linked' => $linked,
-            'shortcode' => $shortcode,
-        ];
-    }
-
-    /**
-     * Tokenizes prose HTML into tags, shortcodes, linked text, protected text, and eligible text.
+     * Tokenizes prose HTML into quote-aware tags, shortcodes, linked text, protected text, and eligible text.
      *
      * @return list<array{type: string, text: string, offset: int}>
      */
@@ -648,7 +1799,7 @@ class AnchorGenius_Bridge_Block_Patcher
         $cursor = 0;
         $a_depth = 0;
         $protected_depth = 0;
-        $pattern = '/<!--.*?-->|<[^>]+>|\[(\/?)([a-zA-Z0-9_-]+)(?:[^\]]*)\]/s';
+        $pattern = '/<!--.*?-->|<\/?[a-zA-Z][a-zA-Z0-9]*(?:\s+(?:[^>"\']|"[^"]*"|\'[^\']*\')*)?\/?>|\[(\/?)([a-zA-Z0-9_-]+)(?:[^\]]*)\]/s';
 
         while ($cursor < $length) {
             if (preg_match($pattern, $html, $match, PREG_OFFSET_CAPTURE, $cursor) !== 1) {
@@ -670,6 +1821,7 @@ class AnchorGenius_Bridge_Block_Patcher
 
                 if (! $is_closing && $sc_name !== '') {
                     $close_pattern = '/\[\/'.preg_quote($sc_name, '/').'\s*\]/i';
+
                     if (preg_match($close_pattern, $html, $close_match, PREG_OFFSET_CAPTURE, $after_open) === 1) {
                         $end_pos = (int) $close_match[0][1] + strlen($close_match[0][0]);
                         $tokens[] = [
@@ -705,9 +1857,9 @@ class AnchorGenius_Bridge_Block_Patcher
                 $a_depth++;
             } elseif (preg_match('/^<\/a\s*>/i', $full_match) === 1) {
                 $a_depth = max(0, $a_depth - 1);
-            } elseif (! $self_closing && preg_match('/^<(?:code|pre|script|style|button|option|select)(?:\s|>)/i', $full_match) === 1) {
+            } elseif (! $self_closing && preg_match('/^<(?:code|pre|script|style|button|option|select|svg|textarea|noscript)(?:\s|>)/i', $full_match) === 1) {
                 $protected_depth++;
-            } elseif (preg_match('/^<\/(?:code|pre|script|style|button|option|select)\s*>/i', $full_match) === 1) {
+            } elseif (preg_match('/^<\/(?:code|pre|script|style|button|option|select|svg|textarea|noscript)\s*>/i', $full_match) === 1) {
                 $protected_depth = max(0, $protected_depth - 1);
             }
 
@@ -754,7 +1906,7 @@ class AnchorGenius_Bridge_Block_Patcher
      * @param  array<string, mixed>  $state
      * @return true|array<string, mixed>
      */
-    private static function evaluate_scan_state(array $state)
+    private static function evaluate_scan_state(array $state, string $operation)
     {
         $count = count($state['matches']);
 
@@ -769,7 +1921,42 @@ class AnchorGenius_Bridge_Block_Patcher
             );
         }
 
-        if (! empty($state['linked'])) {
+        if (! empty($state['image_link'])) {
+            return self::error(
+                'unsupported_block',
+                'Image or media links cannot be updated or unlinked automatically.'
+            );
+        }
+
+        if (! empty($state['link_ambiguous'])) {
+            return self::error(
+                'link_ambiguous',
+                'More than one matching link was found inside the excerpt. Specify link_id or a narrower excerpt.'
+            );
+        }
+
+        if (! empty($state['link_not_found']) && $operation !== 'insert') {
+            return self::error(
+                'link_not_found',
+                'No matching link was found inside the matched excerpt.'
+            );
+        }
+
+        if (! empty($state['anchor_ambiguous'])) {
+            return self::error(
+                'anchor_ambiguous',
+                'Anchor text occurred more than once inside the matched excerpt.'
+            );
+        }
+
+        if (! empty($state['anchor_not_in_excerpt'])) {
+            return self::error(
+                'anchor_not_in_excerpt',
+                'Anchor text was not found inside the matched excerpt.'
+            );
+        }
+
+        if (! empty($state['linked']) && $operation === 'insert') {
             return self::error(
                 'anchor_already_linked',
                 'Anchor text or excerpt is already inside a link.'
@@ -790,24 +1977,105 @@ class AnchorGenius_Bridge_Block_Patcher
     }
 
     /**
+     * Finds an existing linked draft copy for ($source_post_id, $patch_id) for idempotent retries.
+     */
+    private static function find_existing_draft_by_patch_id(int $source_post_id, string $patch_id): ?WP_Post
+    {
+        if (function_exists('get_posts')) {
+            $found = get_posts([
+                'post_type' => 'any',
+                'post_status' => ['draft', 'pending'],
+                'posts_per_page' => 1,
+                'meta_query' => [
+                    'relation' => 'AND',
+                    ['key' => self::META_SOURCE_POST, 'value' => (string) $source_post_id],
+                    ['key' => self::META_PATCH_ID, 'value' => $patch_id],
+                ],
+            ]);
+
+            if (is_array($found) && isset($found[0]) && $found[0] instanceof WP_Post) {
+                return $found[0];
+            }
+
+            return null;
+        }
+
+        // Fallback for standalone CLI test harness without get_posts().
+        if (isset($GLOBALS['__agb_posts']) && is_array($GLOBALS['__agb_posts'])) {
+            foreach ($GLOBALS['__agb_posts'] as $candidate) {
+                if (! $candidate instanceof WP_Post) {
+                    continue;
+                }
+
+                if (! in_array((string) $candidate->post_status, ['draft', 'pending'], true)) {
+                    continue;
+                }
+
+                $src = (int) get_post_meta($candidate->ID, self::META_SOURCE_POST, true);
+                $pid = (string) get_post_meta($candidate->ID, self::META_PATCH_ID, true);
+
+                if ($src === $source_post_id && $pid === $patch_id) {
+                    return $candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Inserts or updates a post while suspending KSES only when running as an unauthenticated bearer request
+     * so valid Gutenberg markup (e.g. inline SVGs in untouched blocks) is not silently stripped.
+     *
+     * @param  array<string, mixed>  $data
+     * @return int|WP_Error
+     */
+    private static function insert_or_update_post_preserving_markup(array $data, bool $is_update)
+    {
+        $suspend_kses = (function_exists('get_current_user_id') && (int) get_current_user_id() === 0)
+            && function_exists('kses_remove_filters')
+            && function_exists('kses_init_filters');
+
+        if ($suspend_kses) {
+            kses_remove_filters();
+        }
+
+        try {
+            if ($is_update && function_exists('wp_update_post')) {
+                return wp_update_post($data, true);
+            }
+
+            return wp_insert_post($data, true);
+        } finally {
+            if ($suspend_kses) {
+                kses_init_filters();
+            }
+        }
+    }
+
+    /**
      * Verifies that patched content differs from original content only by substituting
-     * $before_excerpt with $after_excerpt at a single offset.
+     * $raw_before with $after_excerpt at a single offset.
      */
     private static function is_exact_single_excerpt_substitution(
         string $original,
         string $patched,
-        string $before_excerpt,
+        string $raw_before,
         string $after_excerpt
     ): bool {
-        $pos = strpos($patched, $after_excerpt);
+        $offset = 0;
 
-        if ($pos === false) {
-            return false;
+        while (false !== ($pos = strpos($patched, $after_excerpt, $offset))) {
+            $reconstructed = substr_replace($patched, $raw_before, $pos, strlen($after_excerpt));
+
+            if ($reconstructed === $original) {
+                return true;
+            }
+
+            $offset = $pos + 1;
         }
 
-        $reconstructed = substr_replace($patched, $before_excerpt, $pos, strlen($after_excerpt));
-
-        return $reconstructed === $original;
+        return false;
     }
 
     /**
@@ -825,30 +2093,41 @@ class AnchorGenius_Bridge_Block_Patcher
             return true;
         }
 
-        $plain = strip_tags($without_comments);
+        $plain = self::extract_visible_text($without_comments);
+        $norm_needle = self::normalize_visible_text($needle);
 
-        return strpos($plain, $needle) !== false;
+        return $norm_needle !== '' && strpos($plain, $norm_needle) !== false;
     }
 
     /**
-     * Validates excerpt, anchor, and URL inputs before touching content.
+     * Validates inputs for an insert operation.
      *
      * @return true|array<string, mixed>
      */
-    private static function validate_inputs(string $before_excerpt, string $anchor_text, string $target_url)
+    private static function validate_insert_inputs(string $before_excerpt, string $anchor_text, string $target_url, ?string $rel)
     {
         if (trim($before_excerpt) === '' || trim($anchor_text) === '' || trim($target_url) === '') {
             return self::error('invalid_input', 'Before excerpt, anchor text, and target URL are required.');
         }
 
-        if (strpos($anchor_text, '<') !== false || strpos($anchor_text, '>') !== false) {
-            return self::error('invalid_input', 'Anchor text must be plain text without HTML tags.');
+        if (! self::is_safe_anchor_text($anchor_text)) {
+            return self::error('invalid_input', 'Anchor text must be plain text without HTML tags, shortcodes, or block delimiters.');
         }
 
-        $occurrences = substr_count($before_excerpt, $anchor_text);
+        if (self::sanitize_target_url($target_url) === null) {
+            return self::error('invalid_target_url', 'Target URL must be an http, https, or root-relative path.');
+        }
+
+        if ($rel !== null && trim($rel) !== '' && self::sanitize_rel($rel) === null) {
+            return self::error('invalid_rel', 'Unsupported rel token. Allowed: nofollow, ugc, sponsored, noopener, noreferrer.');
+        }
+
+        $norm_excerpt = self::normalize_visible_text($before_excerpt);
+        $norm_anchor = self::normalize_visible_text($anchor_text);
+        $occurrences = $norm_anchor !== '' ? substr_count($norm_excerpt, $norm_anchor) : 0;
 
         if ($occurrences === 0) {
-            return self::error('anchor_not_in_excerpt', 'Anchor text must occur verbatim inside before_excerpt.');
+            return self::error('anchor_not_in_excerpt', 'Anchor text must occur inside before_excerpt.');
         }
 
         if ($occurrences > 1) {
@@ -856,6 +2135,126 @@ class AnchorGenius_Bridge_Block_Patcher
         }
 
         return true;
+    }
+
+    /**
+     * Validates inputs for an update operation.
+     *
+     * @param  array<string, mixed>  $params
+     * @return true|array<string, mixed>
+     */
+    private static function validate_update_inputs(array $params)
+    {
+        $has_link_id = isset($params['link_id']) && is_string($params['link_id']) && trim($params['link_id']) !== '';
+        $has_existing_href = isset($params['existing_href']) && is_string($params['existing_href']) && trim($params['existing_href']) !== '';
+
+        if (! $has_link_id && ! $has_existing_href) {
+            return self::error('invalid_input', 'Provide existing_href or link_id to identify the link to update.');
+        }
+
+        $has_target = isset($params['target_url']) && is_string($params['target_url']) && trim($params['target_url']) !== '';
+        $has_anchor = isset($params['new_anchor_text']) && is_string($params['new_anchor_text']) && trim($params['new_anchor_text']) !== '';
+        $has_rel = array_key_exists('rel', $params) && $params['rel'] !== null;
+
+        if (! $has_target && ! $has_anchor && ! $has_rel) {
+            return self::error('invalid_input', 'Provide at least one change: target_url, new_anchor_text, or rel.');
+        }
+
+        if ($has_target && self::sanitize_target_url((string) $params['target_url']) === null) {
+            return self::error('invalid_target_url', 'Target URL must be an http, https, or root-relative path.');
+        }
+
+        if ($has_anchor && ! self::is_safe_anchor_text((string) $params['new_anchor_text'])) {
+            return self::error('invalid_input', 'new_anchor_text must be plain text without HTML tags, shortcodes, or block delimiters.');
+        }
+
+        if ($has_rel) {
+            if (! is_string($params['rel'])) {
+                return self::error('invalid_rel', 'rel must be a string of allowlisted tokens or empty string.');
+            }
+
+            if (trim($params['rel']) !== '' && self::sanitize_rel($params['rel']) === null) {
+                return self::error('invalid_rel', 'Unsupported rel token. Allowed: nofollow, ugc, sponsored, noopener, noreferrer.');
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Validates inputs for a remove operation.
+     *
+     * @param  array<string, mixed>  $params
+     * @return true|array<string, mixed>
+     */
+    private static function validate_remove_inputs(array $params)
+    {
+        $has_link_id = isset($params['link_id']) && is_string($params['link_id']) && trim($params['link_id']) !== '';
+        $has_existing_href = isset($params['existing_href']) && is_string($params['existing_href']) && trim($params['existing_href']) !== '';
+
+        if (! $has_link_id && ! $has_existing_href) {
+            return self::error('invalid_input', 'Provide existing_href or link_id to identify the link to remove.');
+        }
+
+        return true;
+    }
+
+    /**
+     * Refuses HTML tags, Gutenberg comment delimiters, and WordPress shortcodes in anchor text.
+     */
+    private static function is_safe_anchor_text(string $anchor_text): bool
+    {
+        if (trim($anchor_text) === '') {
+            return false;
+        }
+
+        if (strpos($anchor_text, '<') !== false || strpos($anchor_text, '>') !== false) {
+            return false;
+        }
+
+        if (strpos($anchor_text, '<!--') !== false || strpos($anchor_text, '-->') !== false) {
+            return false;
+        }
+
+        if (preg_match('/\[\/?[a-zA-Z0-9_-]+(?:\s[^\]]*)?\]/', $anchor_text) === 1) {
+            return false;
+        }
+
+        if (preg_match('/[\x00-\x1F\x7F]/', $anchor_text) === 1) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Validates and normalizes an allowlisted space-separated rel string. Returns '' for empty, null for invalid.
+     */
+    public static function sanitize_rel(string $rel): ?string
+    {
+        $trimmed = trim($rel);
+
+        if ($trimmed === '') {
+            return '';
+        }
+
+        $parts = preg_split('/\s+/', strtolower($trimmed), -1, PREG_SPLIT_NO_EMPTY);
+
+        if (! is_array($parts)) {
+            return null;
+        }
+
+        $clean = [];
+
+        foreach ($parts as $token) {
+            if (! in_array($token, self::ALLOWED_REL_TOKENS, true)) {
+                return null;
+            }
+
+            $clean[] = $token;
+        }
+
+        return implode(' ', array_values(array_unique($clean)));
     }
 
     /**
@@ -893,38 +2292,23 @@ class AnchorGenius_Bridge_Block_Patcher
     }
 
     /**
-     * Builds the replacement anchor tag HTML with escaped anchor text, escaped URL, optional rel,
-     * and wp_kses filtering restricted solely to <a href rel>.
+     * Wraps a verified raw inline anchor slice (preserving existing inline formatting like <em>) in an <a> tag.
      */
-    private static function build_anchor_html(string $anchor_text, string $safe_url, ?string $rel): string
+    private static function build_anchor_html_with_raw_inner(string $raw_anchor_slice, string $safe_url, ?string $rel): string
     {
         $rel_attr = '';
 
         if ($rel !== null && trim($rel) !== '') {
-            $parts = preg_split('/\s+/', trim($rel));
-            $clean = [];
+            $clean_rel = self::sanitize_rel($rel);
 
-            if (is_array($parts)) {
-                foreach ($parts as $token) {
-                    if (preg_match('/^[a-z0-9-]+$/i', $token) === 1) {
-                        $clean[] = strtolower($token);
-                    }
-                }
-            }
-
-            if ($clean !== []) {
-                $rel_value = implode(' ', array_values(array_unique($clean)));
-                $rel_attr = ' rel="'.(function_exists('esc_attr') ? esc_attr($rel_value) : htmlspecialchars($rel_value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')).'"';
+            if ($clean_rel !== null && $clean_rel !== '') {
+                $rel_attr = ' rel="'.(function_exists('esc_attr') ? esc_attr($clean_rel) : htmlspecialchars($clean_rel, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')).'"';
             }
         }
 
-        $safe_anchor = function_exists('esc_html')
-            ? esc_html($anchor_text)
-            : htmlspecialchars($anchor_text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $html = '<a href="'.$safe_url.'"'.$rel_attr.'>'.$raw_anchor_slice.'</a>';
 
-        $html = '<a href="'.$safe_url.'"'.$rel_attr.'>'.$safe_anchor.'</a>';
-
-        if (function_exists('wp_kses')) {
+        if (function_exists('wp_kses') && strpos($raw_anchor_slice, '<') === false) {
             return (string) wp_kses($html, ['a' => ['href' => true, 'rel' => true]]);
         }
 
@@ -964,20 +2348,6 @@ class AnchorGenius_Bridge_Block_Patcher
         }
 
         return $positions;
-    }
-
-    /**
-     * Replaces the single verified occurrence of needle within subject.
-     */
-    private static function replace_once(string $subject, string $needle, string $replacement): string
-    {
-        $pos = strpos($subject, $needle);
-
-        if ($pos === false) {
-            return $subject;
-        }
-
-        return substr_replace($subject, $replacement, $pos, strlen($needle));
     }
 
     /**
