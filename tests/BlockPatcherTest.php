@@ -14,7 +14,7 @@ if (! defined('ABSPATH')) {
     define('ABSPATH', __DIR__.'/../');
 }
 if (! defined('ANCHORGENIUS_BRIDGE_VERSION')) {
-    define('ANCHORGENIUS_BRIDGE_VERSION', '2.0.0');
+    define('ANCHORGENIUS_BRIDGE_VERSION', '2.1.1');
 }
 
 // ---- Minimal WordPress class & function stubs for standalone testing --------------------------
@@ -43,10 +43,36 @@ $GLOBALS['__agb_auth_salt'] = 'initial-auth-salt';
 $GLOBALS['__agb_next_post_id'] = 1000;
 /** @var bool */
 $GLOBALS['__agb_kses_active'] = true;
+/** @var bool */
+$GLOBALS['__agb_simulate_multisite_kses'] = false;
+/** @var callable|null */
+$GLOBALS['__agb_post_save_filter'] = null;
 /** @var list<array{url: string, args: array<string, mixed>}> */
 $GLOBALS['__agb_safe_posts'] = [];
+/** @var list<mixed> */
+$GLOBALS['__agb_safe_post_responses'] = [];
 /** @var list<array{url: string, args: array<string, mixed>}> */
 $GLOBALS['__agb_unsafe_posts'] = [];
+/** @var string|null */
+$GLOBALS['__agb_api_origin'] = null;
+/** @var string|null */
+$GLOBALS['__agb_seo_plugin'] = null;
+/** @var string */
+$GLOBALS['__agb_home_url'] = 'https://example.com/';
+/** @var string */
+$GLOBALS['__agb_rest_url_base'] = 'https://example.com/wp-json/';
+/** @var array<int, int> */
+$GLOBALS['__agb_post_locks'] = [];
+/** @var list<int> */
+$GLOBALS['__agb_cleaned_post_caches'] = [];
+/** @var list<array{hook: string, args: list<mixed>}> */
+$GLOBALS['__agb_actions_fired'] = [];
+/** @var list<array<string, mixed>> */
+$GLOBALS['__agb_get_posts_calls'] = [];
+/** @var int */
+$GLOBALS['__agb_get_post_calls'] = 0;
+/** @var list<string> */
+$GLOBALS['__agb_public_post_types'] = ['post', 'page'];
 
 if (! class_exists('WP_Post')) {
     class WP_Post
@@ -164,10 +190,28 @@ if (! class_exists('WP_REST_Response')) {
 
         public int $status;
 
+        /** @var array<string, string> */
+        private array $headers = [];
+
         public function __construct(mixed $data = null, int $status = 200)
         {
             $this->data = $data;
             $this->status = $status;
+        }
+
+        public function header(string $key, string $value, bool $replace = true): void
+        {
+            if ($replace || ! isset($this->headers[$key])) {
+                $this->headers[$key] = $value;
+            }
+        }
+
+        /**
+         * @return array<string, string>
+         */
+        public function get_headers(): array
+        {
+            return $this->headers;
         }
     }
 }
@@ -217,6 +261,13 @@ function set_transient(string $transient, mixed $value, int $expiration = 0): bo
     return true;
 }
 
+function delete_transient(string $transient): bool
+{
+    unset($GLOBALS['__agb_transients'][$transient]);
+
+    return true;
+}
+
 function wp_salt(string $scheme = 'auth'): string
 {
     return $GLOBALS['__agb_auth_salt'].'-'.$scheme;
@@ -243,12 +294,25 @@ function apply_filters(string $hook, mixed $value): mixed
         return (bool) $GLOBALS['__agb_allow_insecure'];
     }
 
+    if ($hook === 'anchorgenius_bridge_api_origin' && is_string($GLOBALS['__agb_api_origin'])) {
+        return $GLOBALS['__agb_api_origin'];
+    }
+
+    if ($hook === 'anchorgenius_bridge_detected_seo_plugin' && is_string($GLOBALS['__agb_seo_plugin'])) {
+        return $GLOBALS['__agb_seo_plugin'];
+    }
+
     return $value;
 }
 
 function get_current_user_id(): int
 {
     return (int) $GLOBALS['__agb_current_user_id'];
+}
+
+function is_user_logged_in(): bool
+{
+    return get_current_user_id() > 0;
 }
 
 function user_can(int $user_id, string $cap, mixed $object_id = null): bool
@@ -275,7 +339,69 @@ function current_user_can(string $cap, mixed $object_id = null): bool
 
 function get_post(int $post_id): ?WP_Post
 {
+    $GLOBALS['__agb_get_post_calls']++;
+
     return $GLOBALS['__agb_posts'][$post_id] ?? null;
+}
+
+function get_post_status(int $post_id): string|false
+{
+    $post = $GLOBALS['__agb_posts'][$post_id] ?? null;
+
+    return $post instanceof WP_Post ? (string) $post->post_status : false;
+}
+
+function wp_trash_post(int $post_id): WP_Post|false|null
+{
+    if (! isset($GLOBALS['__agb_posts'][$post_id])) {
+        return false;
+    }
+
+    $GLOBALS['__agb_posts'][$post_id]->post_status = 'trash';
+
+    return $GLOBALS['__agb_posts'][$post_id];
+}
+
+function wp_check_post_lock(int $post_id): int|false
+{
+    $lock_user = (int) ($GLOBALS['__agb_post_locks'][$post_id] ?? 0);
+
+    if ($lock_user > 0 && $lock_user !== get_current_user_id()) {
+        return $lock_user;
+    }
+
+    return false;
+}
+
+function clean_post_cache(int $post_id): void
+{
+    $GLOBALS['__agb_cleaned_post_caches'][] = $post_id;
+}
+
+function do_action(string $hook, mixed ...$args): void
+{
+    $GLOBALS['__agb_actions_fired'][] = ['hook' => $hook, 'args' => array_values($args)];
+}
+
+/**
+ * @param  array<string, mixed>  $args
+ * @return array<string, string>
+ */
+function get_post_types(array $args = [], string $output = 'names'): array
+{
+    $types = $GLOBALS['__agb_public_post_types'];
+    $map = [];
+
+    foreach ($types as $slug) {
+        $map[$slug] = $slug;
+    }
+
+    return $map;
+}
+
+function plugin_basename(string $file): string
+{
+    return 'anchorgenius-bridge/'.basename($file);
 }
 
 function url_to_postid(string $url): int
@@ -322,7 +448,18 @@ function wp_update_post(array $data, bool $wp_error = false): int|WP_Error
     $old_status = (string) $post->post_status;
 
     if (array_key_exists('post_content', $data) && is_string($data['post_content'])) {
-        $post->post_content = stripslashes($data['post_content']);
+        $content = stripslashes($data['post_content']);
+
+        // Simulate Multisite site-admin KSES stripping <iframe> and <svg> when filters remain active!
+        if ($GLOBALS['__agb_kses_active'] && (get_current_user_id() === 0 || $GLOBALS['__agb_simulate_multisite_kses'])) {
+            $content = (string) preg_replace('/<(?:svg|iframe)\b.*?<\/(?:svg|iframe)>/is', '', $content);
+        }
+
+        if (is_callable($GLOBALS['__agb_post_save_filter'])) {
+            $content = (string) ($GLOBALS['__agb_post_save_filter'])($content);
+        }
+
+        $post->post_content = $content;
     }
 
     if (array_key_exists('post_status', $data) && is_string($data['post_status'])) {
@@ -454,11 +591,33 @@ function wp_kses(string $string, array $allowed_html): string
 /**
  * @param  array<string, mixed>  $args
  */
-function wp_safe_remote_post(string $url, array $args = []): array
+function wp_safe_remote_post(string $url, array $args = []): mixed
 {
     $GLOBALS['__agb_safe_posts'][] = ['url' => $url, 'args' => $args];
 
-    return ['response' => ['code' => 200]];
+    if ($GLOBALS['__agb_safe_post_responses'] !== []) {
+        return array_shift($GLOBALS['__agb_safe_post_responses']);
+    }
+
+    return ['response' => ['code' => 200], 'body' => ''];
+}
+
+function wp_remote_retrieve_response_code(mixed $response): int
+{
+    if (! is_array($response)) {
+        return 0;
+    }
+
+    return (int) ($response['response']['code'] ?? 0);
+}
+
+function wp_remote_retrieve_body(mixed $response): string
+{
+    if (! is_array($response)) {
+        return '';
+    }
+
+    return is_string($response['body'] ?? null) ? $response['body'] : '';
 }
 
 /**
@@ -678,9 +837,142 @@ function __(string $text, string $domain = 'default'): string
     return $text;
 }
 
+function _n(string $single, string $plural, int $number, string $domain = 'default'): string
+{
+    return $number === 1 ? $single : $plural;
+}
+
 function admin_url(string $path = ''): string
 {
     return 'https://example.com/wp-admin/'.ltrim($path, '/');
+}
+
+function home_url(string $path = ''): string
+{
+    return rtrim((string) $GLOBALS['__agb_home_url'], '/').'/'.ltrim($path, '/');
+}
+
+function rest_url(string $path = ''): string
+{
+    $base = (string) $GLOBALS['__agb_rest_url_base'];
+
+    if (str_contains($base, '?')) {
+        return $base.ltrim($path, '/');
+    }
+
+    return rtrim($base, '/').'/'.ltrim($path, '/');
+}
+
+function plugins_url(string $path = '', string $plugin = ''): string
+{
+    return 'https://example.com/wp-content/plugins/anchorgenius-bridge/'.ltrim($path, '/');
+}
+
+/**
+ * Mirrors WordPress core add_query_arg(): does NOT auto-encode parameter values.
+ * Callers passing URLs containing '&' must pre-encode values with rawurlencode().
+ *
+ * @param  array<string, scalar>  $args
+ */
+function add_query_arg(array $args, string $url): string
+{
+    $pairs = [];
+
+    foreach ($args as $key => $val) {
+        $pairs[] = $key.'='.$val;
+    }
+
+    $separator = str_contains($url, '?') ? '&' : '?';
+
+    return $url.$separator.implode('&', $pairs);
+}
+
+function wp_nonce_url(string $actionurl, string $action = '-1', string $name = '_wpnonce'): string
+{
+    return add_query_arg([$name => 'nonce_'.$action], $actionurl);
+}
+
+/**
+ * @param  array<string, mixed>  $args
+ * @return list<WP_Post>|list<int>
+ */
+function get_posts(array $args = []): array
+{
+    $GLOBALS['__agb_get_posts_calls'][] = $args;
+
+    $raw_types = $args['post_type'] ?? ['post'];
+    $any_type = $raw_types === 'any' || (is_array($raw_types) && in_array('any', $raw_types, true));
+    $post_types = is_array($raw_types) ? $raw_types : [$raw_types];
+    $raw_statuses = $args['post_status'] ?? ['publish'];
+    $any_status = $raw_statuses === 'any' || (is_array($raw_statuses) && in_array('any', $raw_statuses, true));
+    $post_statuses = is_array($raw_statuses) ? $raw_statuses : [$raw_statuses];
+    $post_in = isset($args['post__in']) && is_array($args['post__in']) ? array_map('intval', $args['post__in']) : null;
+    $meta_key = isset($args['meta_key']) && is_string($args['meta_key']) ? $args['meta_key'] : '';
+    $meta_query = isset($args['meta_query']) && is_array($args['meta_query']) ? $args['meta_query'] : [];
+    $limit = isset($args['posts_per_page']) ? (int) $args['posts_per_page'] : 100;
+    $paged = isset($args['paged']) ? max(1, (int) $args['paged']) : 1;
+    $fields = isset($args['fields']) && is_string($args['fields']) ? $args['fields'] : 'all';
+
+    $matched = [];
+
+    foreach ($GLOBALS['__agb_posts'] as $post) {
+        if (! $post instanceof WP_Post) {
+            continue;
+        }
+        if ($post_in !== null && ! in_array((int) $post->ID, $post_in, true)) {
+            continue;
+        }
+        if (! $any_type && ! in_array($post->post_type, $post_types, true)) {
+            continue;
+        }
+        if (! $any_status && ! in_array($post->post_status, $post_statuses, true)) {
+            continue;
+        }
+        if ($meta_key !== '') {
+            $meta_val = $GLOBALS['__agb_post_meta'][$post->ID][$meta_key] ?? null;
+            if ($meta_val === null || $meta_val === '') {
+                continue;
+            }
+        }
+        if ($meta_query !== []) {
+            $matched_query = true;
+            foreach ($meta_query as $clause) {
+                if (! is_array($clause) || ! isset($clause['key'])) {
+                    continue;
+                }
+                $actual = $GLOBALS['__agb_post_meta'][$post->ID][(string) $clause['key']] ?? null;
+                if (array_key_exists('value', $clause)) {
+                    if ($actual === null || (string) $actual !== (string) $clause['value']) {
+                        $matched_query = false;
+                        break;
+                    }
+                } elseif ($actual === null || $actual === '') {
+                    $matched_query = false;
+                    break;
+                }
+            }
+            if (! $matched_query) {
+                continue;
+            }
+        }
+        $matched[] = $post;
+    }
+
+    if ($limit > 0) {
+        $offset = ($paged - 1) * $limit;
+        $matched = array_slice($matched, $offset, $limit);
+    }
+
+    if ($fields === 'ids') {
+        return array_map(static fn (WP_Post $p): int => (int) $p->ID, $matched);
+    }
+
+    return $matched;
+}
+
+function add_filter(string $hook, mixed $callback, int $priority = 10, int $accepted_args = 1): bool
+{
+    return true;
 }
 
 function wp_nonce_field(string $action, string $name = '_wpnonce', bool $referer = true, bool $display = true): string
@@ -720,9 +1012,26 @@ function agb_reset_state(): void
     $GLOBALS['__agb_auth_salt'] = 'initial-auth-salt';
     $GLOBALS['__agb_next_post_id'] = 1000;
     $GLOBALS['__agb_kses_active'] = true;
+    $GLOBALS['__agb_simulate_multisite_kses'] = false;
+    $GLOBALS['__agb_post_save_filter'] = null;
     $GLOBALS['__agb_safe_posts'] = [];
+    $GLOBALS['__agb_safe_post_responses'] = [];
     $GLOBALS['__agb_unsafe_posts'] = [];
+    $GLOBALS['__agb_api_origin'] = null;
+    $GLOBALS['__agb_seo_plugin'] = null;
+    $GLOBALS['__agb_home_url'] = 'https://example.com/';
+    $GLOBALS['__agb_rest_url_base'] = 'https://example.com/wp-json/';
+    $GLOBALS['__agb_post_locks'] = [];
+    $GLOBALS['__agb_cleaned_post_caches'] = [];
+    $GLOBALS['__agb_actions_fired'] = [];
+    $GLOBALS['__agb_get_posts_calls'] = [];
+    $GLOBALS['__agb_get_post_calls'] = 0;
+    $GLOBALS['__agb_public_post_types'] = ['post', 'page'];
+    $_GET = [];
     $_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+    if (class_exists('AnchorGenius_Bridge_Proposals_Admin')) {
+        AnchorGenius_Bridge_Proposals_Admin::reset_column_cache();
+    }
 }
 
 function agb_test(string $name, callable $fn): void
@@ -1146,10 +1455,11 @@ agb_test('Private, draft, pending, future, trashed, and password-protected posts
     }
 });
 
-agb_test('stage_meta_draft requires service-user edit_post on source and linked draft, explicit META_SOURCE_POST linkage, and apply_staged_meta enforces edit_post', static function (): void {
+agb_test('stage_meta_draft requires supported SEO plugin, service-user edit_post on source and linked draft, explicit META_SOURCE_POST linkage, and apply_staged_meta enforces edit_post', static function (): void {
     $GLOBALS['__agb_posts'][20] = new WP_Post(['ID' => 20, 'post_type' => 'post', 'post_status' => 'publish', 'post_title' => 'Source']);
     $GLOBALS['__agb_posts'][21] = new WP_Post(['ID' => 21, 'post_type' => 'post', 'post_status' => 'draft', 'post_parent' => 20, 'post_title' => 'Unrelated Child Draft']);
     $GLOBALS['__agb_current_user_id'] = 0;
+    $GLOBALS['__agb_seo_plugin'] = 'yoast';
 
     // 1. No service user configured -> fails closed with service_user_required (and HTTP 403 via REST)!
     $noServiceUser = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(20, 'Blocked Title');
@@ -1181,13 +1491,13 @@ agb_test('stage_meta_draft requires service-user edit_post on source and linked 
     $noDraftCap = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(20, 'Unauthorized Draft Title', null, 21);
     agb_assert_true(empty($noDraftCap['ok']), 'Service user lacking edit_post on linked draft must fail closed.');
     agb_assert_same('service_user_required', $noDraftCap['code'], 'Expected service_user_required for unauthorized draft post.');
-    agb_assert_same('', get_post_meta(21, '_anchorgenius_draft_title', true), 'No SEO meta may be written to unauthorized draft.');
+    agb_assert_same('', get_post_meta(21, '_yoast_wpseo_title', true), 'No SEO meta may be written to unauthorized draft.');
 
     // 5. Grant edit_post on both 20 and 21 -> succeeds!
     $GLOBALS['__agb_user_caps'][9]['edit_post'] = [20, 21];
     $ok = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(20, 'Approved Title', null, 21);
     agb_assert_true(! empty($ok['ok']), 'Explicit META_SOURCE_POST linked draft with authorized service user must succeed.');
-    agb_assert_same('Approved Title', get_post_meta(21, '_anchorgenius_draft_title', true), 'Staged title should be written to authorized linked draft.');
+    agb_assert_same('Approved Title', get_post_meta(21, '_yoast_wpseo_title', true), 'Staged title should be written to authorized linked draft.');
 
     // 6. apply_staged_meta() enforces current_user_can('edit_post', 20) and applies staged SEO meta cleanly.
     $denied_apply = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(20);
@@ -1195,7 +1505,7 @@ agb_test('stage_meta_draft requires service-user edit_post on source and linked 
     $GLOBALS['__agb_current_user_id'] = 9;
     $applied = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(20);
     agb_assert_true(! empty($applied['ok']), 'Authorized editor apply_staged_meta must succeed.');
-    agb_assert_same('Approved Title', get_post_meta(20, '_anchorgenius_draft_title', true), 'Applied SEO title must be written to source post.');
+    agb_assert_same('Approved Title', get_post_meta(20, '_yoast_wpseo_title', true), 'Applied SEO title must be written to source post.');
     agb_assert_same('', get_post_meta(20, AnchorGenius_Bridge_Seo_Meta::META_STAGED_SEO, true), 'Staged meta must be cleared after apply.');
 });
 
@@ -1602,6 +1912,7 @@ agb_test('H4/H5/M9: meta box has zero nested <form>, unrelated edits never fire 
     agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'Future unrelated edits after Apply must fire ZERO webhooks.');
 
     // M9: Staging meta_title (patch 951) then meta_description (patch 952) preserves BOTH; retrying 951 returns HTTP 200 idempotent_reuse!
+    $GLOBALS['__agb_seo_plugin'] = 'yoast';
     $r1 = AnchorGenius_Bridge_Rest_Controller::handle_stage_meta_draft(new WP_REST_Request('/anchorgenius/v1/drafts/meta', $headers, [
         'post_id' => 500,
         'meta_title' => 'Espresso Ratios Guide',
@@ -1639,13 +1950,937 @@ agb_test('H4/H5/M9: meta box has zero nested <form>, unrelated edits never fire 
     // Applying staged meta writes both fields and fires webhooks for both patch IDs 951 and 952!
     $meta_applied = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(500);
     agb_assert_true(! empty($meta_applied['ok']), 'apply_staged_meta must succeed.');
-    agb_assert_same('Espresso Ratios Guide', get_post_meta(500, '_anchorgenius_draft_title', true), 'Title must be applied.');
-    agb_assert_same('Dial in your 1:2 espresso extraction ratio.', get_post_meta(500, '_anchorgenius_draft_description', true), 'Description must be applied.');
+    agb_assert_same('Espresso Ratios Guide', get_post_meta(500, '_yoast_wpseo_title', true), 'Title must be applied.');
+    agb_assert_same('Dial in your 1:2 espresso extraction ratio.', get_post_meta(500, '_yoast_wpseo_metadesc', true), 'Description must be applied.');
     agb_assert_same(3, count($GLOBALS['__agb_safe_posts']), 'Applying merged title + description meta must fire webhooks for both patch IDs.');
     $wh2 = json_decode((string) $GLOBALS['__agb_safe_posts'][1]['args']['body'], true);
     $wh3 = json_decode((string) $GLOBALS['__agb_safe_posts'][2]['args']['body'], true);
     agb_assert_same('951', $wh2['patch_id'] ?? null, 'First meta webhook must carry patch_id 951.');
     agb_assert_same('952', $wh3['patch_id'] ?? null, 'Second meta webhook must carry patch_id 952.');
+});
+
+agb_test('v2.1: Proposals Inbox lists pending drafts & staged meta with edit_post filtering, conflict badge, dismiss actions, and Posts list column badges', static function (): void {
+    $GLOBALS['__agb_user_caps'][21] = ['edit_posts' => [-1], 'edit_post' => [600, 602]];
+    $GLOBALS['__agb_user_caps'][22] = ['edit_posts' => [-1], 'edit_post' => [-1]];
+    $GLOBALS['__agb_current_user_id'] = 22;
+
+    $GLOBALS['__agb_posts'][600] = new WP_Post([
+        'ID' => 600,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Espresso Guide',
+        'post_content' => '<p>Check our coffee grinder guide before dialing in shots.</p>',
+    ]);
+    $GLOBALS['__agb_posts'][601] = new WP_Post([
+        'ID' => 601,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Restricted Post',
+        'post_content' => '<p>Read our milk steaming guide for velvety microfoam.</p>',
+    ]);
+    $GLOBALS['__agb_posts'][602] = new WP_Post([
+        'ID' => 602,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Sequential Post',
+        'post_content' => "<!-- wp:paragraph -->\n<p>First paragraph covers burr grinders.</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:paragraph -->\n<p>Second paragraph covers water chemistry.</p>\n<!-- /wp:paragraph -->",
+    ]);
+    $GLOBALS['__agb_posts'][603] = new WP_Post([
+        'ID' => 603,
+        'post_type' => 'post',
+        'post_status' => 'draft',
+        'post_title' => 'Unrelated User Draft',
+        'post_content' => '<p>Normal editorial draft.</p>',
+    ]);
+
+    $draft_a = AnchorGenius_Bridge_Block_Patcher::create_link_draft(600, 'coffee grinder guide before dialing in shots.', 'coffee grinder guide', '/grinders', null, 'p600');
+    $draft_b = AnchorGenius_Bridge_Block_Patcher::create_link_draft(601, 'milk steaming guide for velvety microfoam.', 'milk steaming guide', '/steaming', null, 'p601');
+    $draft_seq_1 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(602, 'First paragraph covers burr grinders.', 'burr grinders', '/burrs', null, 'p602a');
+    $draft_seq_2 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(602, 'Second paragraph covers water chemistry.', 'water chemistry', '/water', null, 'p602b');
+    agb_assert_true(! empty($draft_a['ok']) && ! empty($draft_b['ok']) && ! empty($draft_seq_1['ok']) && ! empty($draft_seq_2['ok']), 'All setup drafts must succeed.');
+
+    $draft_a_id = (int) $draft_a['draft_post_id'];
+    $draft_b_id = (int) $draft_b['draft_post_id'];
+    $draft_seq_1_id = (int) $draft_seq_1['draft_post_id'];
+    $draft_seq_2_id = (int) $draft_seq_2['draft_post_id'];
+
+    $GLOBALS['__agb_seo_plugin'] = 'yoast';
+    AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(600, 'Espresso Guide 2026', 'Dial in espresso with our tested ratios.', null, 'm600');
+    AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(601, 'Restricted Title', null, null, 'm601');
+
+    // Grant user 21 edit_post on draft A and sequential drafts (NOT post 601 or draft B).
+    $GLOBALS['__agb_user_caps'][21]['edit_post'] = [600, 602, 603, $draft_a_id, $draft_seq_1_id, $draft_seq_2_id];
+    $GLOBALS['__agb_current_user_id'] = 21;
+
+    $pending_drafts = AnchorGenius_Bridge_Proposals_Admin::get_pending_link_drafts();
+    agb_assert_same(3, count($pending_drafts), 'User 21 must see only drafts where user has edit_post on both draft and source (excluding post 601).');
+    $draft_a_row = null;
+    foreach ($pending_drafts as $row) {
+        if ($row['draft_id'] === $draft_a_id) {
+            $draft_a_row = $row;
+        }
+    }
+    agb_assert_true(is_array($draft_a_row), 'Draft A must appear in Proposals Inbox.');
+    agb_assert_same(false, $draft_a_row['has_conflict'], 'Untouched source post must have has_conflict=false.');
+    agb_assert_same('insert', $draft_a_row['operation'], 'Operation must be reported as insert.');
+    agb_assert_true(str_contains((string) $draft_a_row['after_excerpt'], '<a href="/grinders">'), 'After excerpt must include proposed link.');
+
+    $pending_meta = AnchorGenius_Bridge_Proposals_Admin::get_pending_staged_meta();
+    agb_assert_same(1, count($pending_meta), 'User 21 must see only staged meta for post 600.');
+    agb_assert_same(600, $pending_meta[0]['post_id'], 'Staged meta row must match post 600.');
+    agb_assert_same('Espresso Guide 2026', $pending_meta[0]['meta_title'], 'Proposed title must be listed.');
+
+    // Applying sequential draft 1 on post 602 must NOT flag sequential draft 2 as a conflict!
+    $applied_seq1 = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source($draft_seq_1_id);
+    agb_assert_true(! empty($applied_seq1['ok']), 'Sequential draft 1 apply must succeed.');
+    agb_assert_same(
+        false,
+        AnchorGenius_Bridge_Proposals_Admin::has_draft_conflict($GLOBALS['__agb_posts'][$draft_seq_2_id], $GLOBALS['__agb_posts'][602]),
+        'Sequential draft 2 must remain conflict-free after another bridge draft applied cleanly.'
+    );
+
+    // Human edit on post 600 triggers upfront conflict badge!
+    $GLOBALS['__agb_posts'][600]->post_content = '<p>Human edited this paragraph after the draft was created.</p>';
+    agb_assert_same(
+        true,
+        AnchorGenius_Bridge_Proposals_Admin::has_draft_conflict($GLOBALS['__agb_posts'][$draft_a_id], $GLOBALS['__agb_posts'][600]),
+        'Human edit to original post must flip upfront conflict badge to true.'
+    );
+
+    // Posts List Column header and badges.
+    $cols = AnchorGenius_Bridge_Proposals_Admin::add_proposals_column(['title' => 'Title']);
+    agb_assert_same('SEO Proposals', $cols[AnchorGenius_Bridge_Proposals_Admin::COLUMN_KEY] ?? null, 'Column header must be SEO Proposals.');
+
+    // Render full Proposals Inbox HTML and verify conflict badge, redirect_to=inbox, and dismiss actions.
+    ob_start();
+    AnchorGenius_Bridge_Proposals_Admin::render_inbox_page();
+    $inbox_html = (string) ob_get_clean();
+    agb_assert_true(str_contains($inbox_html, 'Conflict: Original Edited'), 'Inbox HTML must show upfront conflict badge when source was edited.');
+    agb_assert_true(str_contains($inbox_html, 'name="redirect_to" value="inbox"'), 'Inbox Apply forms must pass redirect_to=inbox.');
+    agb_assert_true(str_contains($inbox_html, 'value="anchorgenius_dismiss_draft"'), 'Inbox must render Dismiss Draft form.');
+    agb_assert_true(str_contains($inbox_html, 'value="anchorgenius_dismiss_meta"'), 'Inbox must render Dismiss Staged Meta form.');
+
+    AnchorGenius_Bridge_Proposals_Admin::reset_column_cache();
+    ob_start();
+    AnchorGenius_Bridge_Proposals_Admin::render_proposals_column(AnchorGenius_Bridge_Proposals_Admin::COLUMN_KEY, 600);
+    $col_html_600 = (string) ob_get_clean();
+    agb_assert_true(str_contains($col_html_600, '1 Link Draft'), 'Post 600 column must show 1 Link Draft badge.');
+    agb_assert_true(str_contains($col_html_600, 'Staged SEO Meta'), 'Post 600 column must show Staged SEO Meta badge.');
+    agb_assert_true(str_contains($col_html_600, 'page=anchorgenius-proposals'), 'Column badges must link to Proposals Inbox.');
+
+    ob_start();
+    AnchorGenius_Bridge_Proposals_Admin::render_proposals_column(AnchorGenius_Bridge_Proposals_Admin::COLUMN_KEY, $draft_a_id);
+    $col_html_draft = (string) ob_get_clean();
+    agb_assert_true(str_contains($col_html_draft, 'Linked SEO Draft'), 'Draft copy row must show Linked SEO Draft badge.');
+
+    // Dismiss capability checks and non-bridge guard.
+    $deny_draft = AnchorGenius_Bridge_Proposals_Admin::dismiss_link_draft($draft_b_id);
+    agb_assert_true(empty($deny_draft['ok']) && $deny_draft['code'] === 'forbidden', 'User lacking edit_post on draft/source cannot dismiss draft B.');
+    agb_assert_true(get_post($draft_b_id) instanceof WP_Post, 'Unauthorized dismiss must NOT delete draft B.');
+
+    $non_bridge = AnchorGenius_Bridge_Proposals_Admin::dismiss_link_draft(603);
+    agb_assert_true(empty($non_bridge['ok']) && $non_bridge['code'] === 'not_a_bridge_draft', 'Dismiss must refuse normal non-bridge drafts.');
+    agb_assert_true(get_post(603) instanceof WP_Post, 'Normal user draft must NEVER be deleted.');
+
+    $deny_meta = AnchorGenius_Bridge_Proposals_Admin::dismiss_staged_meta(601);
+    agb_assert_true(empty($deny_meta['ok']) && $deny_meta['code'] === 'forbidden', 'User lacking edit_post on post 601 cannot dismiss its staged meta.');
+
+    // Authorized dismiss of draft A and staged meta on post 600 succeeds cleanly.
+    $ok_dismiss_draft = AnchorGenius_Bridge_Proposals_Admin::dismiss_link_draft($draft_a_id);
+    agb_assert_true(! empty($ok_dismiss_draft['ok']), 'Authorized editor must be able to dismiss linked draft A.');
+    agb_assert_same(null, get_post($draft_a_id), 'Dismissed linked draft A must be deleted.');
+
+    $ok_dismiss_meta = AnchorGenius_Bridge_Proposals_Admin::dismiss_staged_meta(600);
+    agb_assert_true(! empty($ok_dismiss_meta['ok']), 'Authorized editor must be able to dismiss staged meta on post 600.');
+    agb_assert_same('', get_post_meta(600, AnchorGenius_Bridge_Seo_Meta::META_STAGED_SEO, true), 'Dismissed staged meta must be cleared.');
+});
+
+agb_test('v2.1: One-click Connect enforces single-use user-bound state, zero secrets in URL, saves on 200, and rolls back credentials on failure', static function (): void {
+    $GLOBALS['__agb_user_caps'][30] = ['manage_options' => [-1], 'edit_posts' => [-1], 'edit_post' => [-1]];
+    $GLOBALS['__agb_user_caps'][31] = ['manage_options' => [-1], 'edit_posts' => [-1], 'edit_post' => [-1]];
+    $GLOBALS['__agb_current_user_id'] = 30;
+
+    $connect_url = AnchorGenius_Bridge_Connect::create_connect_url(30);
+    agb_assert_true(str_starts_with($connect_url, 'https://anchorgenius.com/integrations/wordpress/connect?'), 'Connect URL must target AnchorGenius HTTPS connect route.');
+
+    $parsed_query = [];
+    parse_str((string) parse_url($connect_url, PHP_URL_QUERY), $parsed_query);
+    $state = (string) ($parsed_query['state'] ?? '');
+    agb_assert_same(64, strlen($state), 'State must be 32-byte hex (64 chars).');
+    agb_assert_same(ANCHORGENIUS_BRIDGE_VERSION, $parsed_query['plugin_version'] ?? null, 'Connect URL must pass current plugin_version.');
+    agb_assert_same('https://example.com/wp-admin/admin.php?page=anchorgenius-bridge-settings', $parsed_query['return_url'] ?? null, 'return_url must point to AnchorGenius Settings page.');
+    agb_assert_true(! isset($parsed_query['bearer_token']) && ! isset($parsed_query['webhook_secret']), 'Connect redirect URL must NEVER include secrets.');
+
+    // Wrong state fails with zero HTTP calls.
+    $wrong_state = AnchorGenius_Bridge_Connect::complete_handshake('code_abc', str_repeat('a', 64), 30);
+    agb_assert_true(empty($wrong_state['ok']) && $wrong_state['code'] === 'invalid_state', 'Unknown state must be rejected.');
+    agb_assert_same(0, count($GLOBALS['__agb_safe_posts']), 'Invalid state must make zero outbound HTTP calls.');
+
+    // Wrong user trying to consume user 30 state fails closed AND burns the single-use transient!
+    $GLOBALS['__agb_current_user_id'] = 31;
+    $wrong_user = AnchorGenius_Bridge_Connect::complete_handshake('code_abc', $state, 31);
+    agb_assert_true(empty($wrong_user['ok']) && $wrong_user['code'] === 'state_user_mismatch', 'Different admin user must be rejected.');
+    agb_assert_same(0, count($GLOBALS['__agb_safe_posts']), 'User mismatch must make zero outbound HTTP calls.');
+
+    // Replaying the same state as original user 30 now fails because the transient was deleted immediately!
+    $GLOBALS['__agb_current_user_id'] = 30;
+    $replayed = AnchorGenius_Bridge_Connect::complete_handshake('code_abc', $state, 30);
+    agb_assert_true(empty($replayed['ok']) && $replayed['code'] === 'invalid_state', 'State transient must be strictly single-use.');
+
+    // Failed backchannel handshake (HTTP 500) MUST roll back freshly generated token & webhook secret!
+    $url2 = AnchorGenius_Bridge_Connect::create_connect_url(30);
+    parse_str((string) parse_url($url2, PHP_URL_QUERY), $q2);
+    $state2 = (string) $q2['state'];
+    $GLOBALS['__agb_safe_post_responses'][] = [
+        'response' => ['code' => 500],
+        'body' => '{"ok":false,"message":"Server error"}',
+    ];
+
+    $failed_500 = AnchorGenius_Bridge_Connect::complete_handshake('code_fail', $state2, 30);
+    agb_assert_true(empty($failed_500['ok']) && $failed_500['code'] === 'handshake_rejected', 'HTTP 500 handshake must fail.');
+    agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'Handshake must POST once via wp_safe_remote_post.');
+    $sent_payload = json_decode((string) $GLOBALS['__agb_safe_posts'][0]['args']['body'], true);
+    agb_assert_true(is_array($sent_payload) && str_starts_with((string) ($sent_payload['bearer_token'] ?? ''), 'agb_'), 'Handshake payload must include freshly generated bearer_token.');
+    agb_assert_same(false, AnchorGenius_Bridge_Auth::has_token(), 'Failed handshake must revoke freshly generated bearer token.');
+    agb_assert_same(false, AnchorGenius_Bridge_Auth::verify_token((string) $sent_payload['bearer_token']), 'Rolled-back bearer token must not authenticate.');
+    agb_assert_same('', (string) get_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET, ''), 'Failed handshake must clear freshly generated webhook secret.');
+
+    // Invalid handshake response (insecure http:// webhook_url) must also roll back cleanly!
+    $url3 = AnchorGenius_Bridge_Connect::create_connect_url(30);
+    parse_str((string) parse_url($url3, PHP_URL_QUERY), $q3);
+    $state3 = (string) $q3['state'];
+    $GLOBALS['__agb_safe_post_responses'][] = [
+        'response' => ['code' => 200],
+        'body' => json_encode([
+            'ok' => true,
+            'integration_id' => 77,
+            'webhook_url' => 'http://insecure.example.com/webhooks/wordpress/77',
+        ]),
+    ];
+    $bad_scheme = AnchorGenius_Bridge_Connect::complete_handshake('code_http', $state3, 30);
+    agb_assert_true(empty($bad_scheme['ok']) && $bad_scheme['code'] === 'invalid_handshake_response', 'Non-HTTPS webhook_url must be rejected and rolled back.');
+    agb_assert_same(false, AnchorGenius_Bridge_Auth::has_token(), 'Rejected non-HTTPS handshake must leave no active token.');
+
+    // Valid HTTP 200 handshake saves all connection options and enables editor insights!
+    $url4 = AnchorGenius_Bridge_Connect::create_connect_url(30);
+    parse_str((string) parse_url($url4, PHP_URL_QUERY), $q4);
+    $state4 = (string) $q4['state'];
+    $GLOBALS['__agb_safe_post_responses'][] = [
+        'response' => ['code' => 200],
+        'body' => json_encode([
+            'ok' => true,
+            'integration_id' => 77,
+            'webhook_url' => 'https://anchorgenius.com/api/v1/webhooks/wordpress/77',
+            'insights_url' => 'https://anchorgenius.com/api/v1/integrations/wordpress/77/page-insights',
+            'dashboard_url' => 'https://anchorgenius.com/sites/77',
+            'connected_domain' => 'example.com',
+        ]),
+    ];
+
+    $ok = AnchorGenius_Bridge_Connect::complete_handshake('code_valid', $state4, 30);
+    agb_assert_true(! empty($ok['ok']), 'Valid handshake must succeed.');
+    agb_assert_same('77', get_option(AnchorGenius_Bridge_Webhook::OPTION_INTEGRATION_ID), 'integration_id must be persisted.');
+    agb_assert_same('https://anchorgenius.com/api/v1/webhooks/wordpress/77', get_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL), 'webhook_url must be persisted.');
+    agb_assert_same('https://anchorgenius.com/api/v1/integrations/wordpress/77/page-insights', get_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_URL), 'insights_url must be persisted.');
+    agb_assert_same('https://anchorgenius.com/sites/77', get_option(AnchorGenius_Bridge_Connect::OPTION_DASHBOARD_URL), 'dashboard_url must be persisted.');
+    agb_assert_same('example.com', get_option(AnchorGenius_Bridge_Connect::OPTION_CONNECTED_DOMAIN), 'connected_domain must be persisted.');
+    agb_assert_same('1', get_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_ENABLED), 'insights_enabled must default to 1 after Connect handshake.');
+    agb_assert_same(true, AnchorGenius_Bridge_Connect::is_connected(), 'is_connected() must be true.');
+
+    $ok_payload = json_decode((string) $GLOBALS['__agb_safe_posts'][2]['args']['body'], true);
+    agb_assert_same(true, AnchorGenius_Bridge_Auth::verify_token((string) $ok_payload['bearer_token']), 'Persisted bearer token must verify against token sent to AnchorGenius.');
+    agb_assert_same($ok_payload['webhook_secret'], get_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET), 'Persisted webhook secret must match secret sent to AnchorGenius.');
+
+    // Disconnect revokes token and clears connection options (including deleting insights_enabled so fresh connect defaults back to 1).
+    AnchorGenius_Bridge_Connect::disconnect();
+    agb_assert_same(false, AnchorGenius_Bridge_Connect::is_connected(), 'is_connected() must be false after disconnect.');
+    agb_assert_same(false, AnchorGenius_Bridge_Auth::has_token(), 'Bearer token must be revoked on disconnect.');
+    agb_assert_same(null, get_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_ENABLED, null), 'Editor insights option must be deleted on disconnect.');
+    agb_assert_same(false, AnchorGenius_Bridge_Insights::is_enabled(), 'Editor insights must be disabled after disconnect.');
+});
+
+agb_test('v2.1: Editor Insights enforces unconfigured zero-call guard, v2 HMAC signing, 15m caching, refresh bypass, and strict admin/insights edit_post auth', static function (): void {
+    $post_pub = new WP_Post([
+        'ID' => 700,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Grinder Maintenance',
+        'post_content' => '<p>Clean burrs regularly.</p>',
+    ]);
+    $post_draft = new WP_Post([
+        'ID' => 701,
+        'post_type' => 'post',
+        'post_status' => 'draft',
+        'post_title' => 'Unpublished Draft',
+        'post_content' => '<p>Draft text.</p>',
+    ]);
+    $GLOBALS['__agb_posts'][700] = $post_pub;
+    $GLOBALS['__agb_posts'][701] = $post_draft;
+
+    // 1. Unconfigured -> zero outbound calls!
+    agb_assert_same(false, AnchorGenius_Bridge_Insights::is_enabled(), 'Insights must be disabled by default.');
+    $unconfigured = AnchorGenius_Bridge_Insights::fetch_for_post($post_pub);
+    agb_assert_same(false, $unconfigured['ok'], 'Unconfigured insights fetch must return ok=false.');
+    agb_assert_same('not_configured', $unconfigured['code'], 'Expected not_configured code.');
+    agb_assert_same(0, count($GLOBALS['__agb_safe_posts']), 'Unconfigured insights must make ZERO HTTP requests.');
+
+    // 2. Enable and configure credentials.
+    $secret = '0123456789abcdef0123456789abcdef';
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_INTEGRATION_ID, '88');
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET, $secret);
+    update_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_ENABLED, '1');
+    agb_assert_same(true, AnchorGenius_Bridge_Insights::is_enabled(), 'Insights must be enabled once configured.');
+    agb_assert_same(
+        'https://anchorgenius.com/api/v1/integrations/wordpress/88/page-insights',
+        AnchorGenius_Bridge_Insights::resolve_insights_url(),
+        'Insights URL must derive from api_origin and integration_id when not explicitly saved.'
+    );
+
+    // 3. Draft post is ineligible -> zero outbound calls!
+    $draft_res = AnchorGenius_Bridge_Insights::fetch_for_post($post_draft);
+    agb_assert_same('post_not_eligible', $draft_res['code'], 'Ineligible draft post must not trigger insights fetch.');
+    agb_assert_same(0, count($GLOBALS['__agb_safe_posts']), 'Ineligible post must make ZERO HTTP requests.');
+
+    // 4. First fetch for published post 700 sends v2 HMAC-signed POST and caches for 15 minutes.
+    $GLOBALS['__agb_safe_post_responses'][] = [
+        'response' => ['code' => 200],
+        'body' => json_encode([
+            'matched' => true,
+            'dashboard_url' => 'https://anchorgenius.com/sites/88/pages/700',
+            'gsc' => [
+                'clicks' => 142,
+                'impressions' => 3200,
+                'ctr' => 0.0443,
+                'position' => 6.2,
+                'period_days' => 28,
+                'top_queries' => [
+                    ['query' => 'clean burr grinder', 'clicks' => 45, 'impressions' => 900, 'ctr' => 0.05, 'position' => 4.1],
+                ],
+            ],
+            'competing_pages' => [
+                ['url' => 'https://example.com/grinder-care', 'title' => 'Grinder Care', 'query' => 'clean burr grinder', 'clicks' => 12, 'impressions' => 400, 'position' => 8.5],
+            ],
+            'internal_links' => [
+                'incoming_count' => 5,
+                'outgoing_count' => 3,
+                'suggestions' => [
+                    ['direction' => 'outgoing', 'anchor_text' => 'espresso extraction', 'target_url' => 'https://example.com/espresso', 'reason' => 'High topical relevance'],
+                ],
+            ],
+        ]),
+    ];
+
+    $first = AnchorGenius_Bridge_Insights::fetch_for_post($post_pub, false);
+    agb_assert_true(! empty($first['ok']), 'First insights fetch must succeed.');
+    agb_assert_same(false, $first['cached'], 'First fetch must report cached=false.');
+    agb_assert_same(142, $first['gsc']['clicks'], 'GSC clicks must be parsed.');
+    agb_assert_same(5, $first['internal_links']['incoming_count'], 'Incoming link count must be parsed.');
+    agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'First fetch must make exactly 1 signed POST.');
+
+    $req = $GLOBALS['__agb_safe_posts'][0];
+    $h = $req['args']['headers'];
+    $body = (string) $req['args']['body'];
+    agb_assert_same('{"url":"https://example.com/?p=700"}', $body, 'Insights body must send post permalink JSON.');
+    agb_assert_same('2', $h['X-Webhook-Version'] ?? '', 'Insights request must send X-Webhook-Version: 2.');
+    agb_assert_same(
+        AnchorGenius_Bridge_Webhook::sign_payload_v2('88', $body, $secret, (string) $h['X-Webhook-Timestamp'], (string) $h['X-Webhook-Delivery']),
+        (string) ($h['X-Webhook-Signature'] ?? ''),
+        'Insights signature must match v2 HMAC-SHA256 canonical signing.'
+    );
+
+    // 5. Second fetch without refresh serves from transient with ZERO extra HTTP calls!
+    $second = AnchorGenius_Bridge_Insights::fetch_for_post($post_pub, false);
+    agb_assert_true(! empty($second['ok']) && $second['cached'] === true, 'Second fetch must return cached transient.');
+    agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'Cached insights hit must make ZERO additional HTTP requests.');
+
+    // 6. Force refresh bypasses cache and updates transient!
+    $GLOBALS['__agb_safe_post_responses'][] = [
+        'response' => ['code' => 200],
+        'body' => json_encode([
+            'matched' => true,
+            'gsc' => ['clicks' => 155, 'impressions' => 3400, 'ctr' => 0.045, 'position' => 5.9],
+            'internal_links' => ['incoming_count' => 6, 'outgoing_count' => 3],
+        ]),
+    ];
+    $refreshed = AnchorGenius_Bridge_Insights::fetch_for_post($post_pub, true);
+    agb_assert_true(! empty($refreshed['ok']) && $refreshed['cached'] === false, 'Force refresh must bypass cache.');
+    agb_assert_same(155, $refreshed['gsc']['clicks'], 'Refreshed clicks count must update.');
+    agb_assert_same(2, count($GLOBALS['__agb_safe_posts']), 'Force refresh must issue a new HTTP call.');
+
+    // 7. Offline WP_Error fails gracefully without throwing!
+    $GLOBALS['__agb_safe_post_responses'][] = new WP_Error('http_request_failed', 'Connection timed out');
+    $offline = AnchorGenius_Bridge_Insights::fetch_for_post($post_pub, true);
+    agb_assert_same(false, $offline['ok'], 'Offline error must return ok=false gracefully.');
+    agb_assert_same('request_failed', $offline['code'], 'Offline error code must be request_failed.');
+
+    // 8. REST /admin/insights permission_callback strictly requires logged-in user + edit_post (NEVER bearer tokens!).
+    $token = AnchorGenius_Bridge_Auth::generate_token(40);
+    $GLOBALS['__agb_current_user_id'] = 0;
+    $bearer_req = new WP_REST_Request('/anchorgenius/v1/admin/insights', ['Authorization' => 'Bearer '.$token['token']], ['post_id' => 700]);
+    agb_assert_same(false, AnchorGenius_Bridge_Rest_Controller::authorize_admin_insights_request($bearer_req), 'Bearer token without logged-in WP session must be denied on /admin/insights.');
+
+    $GLOBALS['__agb_current_user_id'] = 40;
+    $GLOBALS['__agb_user_caps'][40] = ['edit_posts' => [-1], 'edit_post' => [999]];
+    agb_assert_same(false, AnchorGenius_Bridge_Rest_Controller::authorize_admin_insights_request(new WP_REST_Request('/anchorgenius/v1/admin/insights', [], ['post_id' => 700])), 'Logged-in user lacking edit_post on 700 must be denied.');
+
+    $GLOBALS['__agb_user_caps'][40]['edit_post'] = [700];
+    $admin_req = new WP_REST_Request('/anchorgenius/v1/admin/insights', [], ['post_id' => 700]);
+    agb_assert_same(true, AnchorGenius_Bridge_Rest_Controller::authorize_admin_insights_request($admin_req), 'Logged-in user holding edit_post on 700 must be authorized.');
+
+    $rest_res = AnchorGenius_Bridge_Rest_Controller::handle_admin_insights($admin_req);
+    agb_assert_same(200, $rest_res->status, '/admin/insights must return HTTP 200.');
+    agb_assert_same(155, $rest_res->data['gsc']['clicks'] ?? null, '/admin/insights must return cached insights data.');
+
+    // 9. Classic Editor meta box renders cached insights without nested <form> tags.
+    ob_start();
+    AnchorGenius_Bridge_Insights::render_classic_meta_box($post_pub);
+    $classic_html = (string) ob_get_clean();
+    agb_assert_true(! str_contains(strtolower($classic_html), '<form'), 'Classic insights meta box must never contain nested <form> tags.');
+    agb_assert_true(str_contains($classic_html, 'Clicks: 155'), 'Classic insights meta box must display cached GSC clicks.');
+    agb_assert_true(str_contains($classic_html, 'anchorgenius_refresh_insights'), 'Classic insights meta box must include signed refresh link.');
+});
+
+agb_test('v2.1.1 H1: wpautop-stripped Classic Editor paragraphs without <p> tags extract and patch end-to-end', static function (): void {
+    $classic_wpautop = "<h2>Pour Over Basics</h2>\n\n"
+        ."Start with freshly ground beans and read our <strong>coffee grinder guide</strong> before brewing.\n\n"
+        ."[cta_box label=\"coffee grinder guide\"]\n\n"
+        ."<!-- internal note about coffee grinder guide -->\n\n"
+        .'Next, review our <a href="/old-filters" class="promo">paper filters guide</a> and <em>water ratios</em> carefully.';
+
+    $post = new WP_Post([
+        'ID' => 810,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Classic Editor Post',
+        'post_content' => $classic_wpautop,
+    ]);
+    $GLOBALS['__agb_posts'][810] = $post;
+
+    $doc = AnchorGenius_Bridge_Block_Patcher::extract_document($post);
+    agb_assert_same('classic_html', $doc['content_format'], 'Classic post without blocks must report classic_html.');
+    agb_assert_same(2, count($doc['blocks']), 'Must extract exactly 2 eligible top-level paragraphs (excluding heading, shortcode, and HTML comment).');
+    agb_assert_same('classic/p', $doc['blocks'][0]['block_type'], 'Top-level paragraph 1 must report classic/p.');
+    agb_assert_same('classic/p', $doc['blocks'][1]['block_type'], 'Top-level paragraph 2 must report classic/p.');
+    agb_assert_same(1, count($doc['links']), 'Must extract existing link from top-level paragraph 2.');
+    agb_assert_same('/old-filters', $doc['links'][0]['href'], 'Extracted link href must match.');
+
+    // Insert link inside inline <strong> in top-level paragraph 1.
+    $inserted = AnchorGenius_Bridge_Block_Patcher::patch_content(
+        $classic_wpautop,
+        'read our coffee grinder guide before brewing.',
+        'coffee grinder guide',
+        '/guides/grinders'
+    );
+    agb_assert_true(! empty($inserted['ok']), 'Insert into wpautop-stripped Classic paragraph must succeed.');
+    agb_assert_true(
+        str_contains((string) $inserted['content'], '<strong><a href="/guides/grinders">coffee grinder guide</a></strong>'),
+        'Insert must preserve <strong> formatting and exact byte offset.'
+    );
+    agb_assert_true(
+        str_contains((string) $inserted['content'], '[cta_box label="coffee grinder guide"]'),
+        'Shortcode paragraph must remain completely untouched.'
+    );
+
+    // Update existing link in top-level paragraph 2.
+    $updated = AnchorGenius_Bridge_Block_Patcher::patch_link_update((string) $inserted['content'], [
+        'before_excerpt' => 'review our paper filters guide and water ratios carefully.',
+        'existing_href' => '/old-filters',
+        'target_url' => '/guides/paper-filters',
+        'new_anchor_text' => 'bleached paper filters',
+        'rel' => 'nofollow',
+    ]);
+    agb_assert_true(! empty($updated['ok']), 'Link update in wpautop-stripped Classic paragraph must succeed.');
+    agb_assert_true(
+        str_contains((string) $updated['content'], '<a href="/guides/paper-filters" class="promo" rel="nofollow">bleached paper filters</a>'),
+        'Link update must rewrite href/anchor/rel and preserve class.'
+    );
+
+    // Remove existing link in top-level paragraph 2.
+    $removed = AnchorGenius_Bridge_Block_Patcher::patch_link_remove((string) $updated['content'], [
+        'before_excerpt' => 'review our bleached paper filters and water ratios carefully.',
+        'existing_href' => '/guides/paper-filters',
+    ]);
+    agb_assert_true(! empty($removed['ok']), 'Link remove in wpautop-stripped Classic paragraph must succeed.');
+    agb_assert_true(
+        str_contains((string) $removed['content'], 'Next, review our bleached paper filters and <em>water ratios</em> carefully.'),
+        'Link remove must unwrap anchor while keeping surrounding inline <em> markup.'
+    );
+
+    // Heading and standalone shortcode remain protected.
+    $refused_heading = AnchorGenius_Bridge_Block_Patcher::patch_content($classic_wpautop, 'Pour Over Basics', 'Pour Over', '/pour-over');
+    agb_assert_same('unsupported_block', $refused_heading['code'], 'Classic heading must remain refused.');
+    $refused_sc = AnchorGenius_Bridge_Block_Patcher::patch_content($classic_wpautop, 'cta_box label="coffee grinder guide"', 'cta_box', '/x');
+    agb_assert_same('unsupported_block', $refused_sc['code'], 'Standalone shortcode must remain refused.');
+});
+
+agb_test('v2.1.1 H3: Elementor and Beaver Builder posts refuse content inspection/patching with HTTP 422 while allowing SEO meta staging', static function (): void {
+    $GLOBALS['__agb_current_user_id'] = 14;
+    $GLOBALS['__agb_user_caps'][14] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    $token = AnchorGenius_Bridge_Auth::generate_token(14);
+    $GLOBALS['__agb_seo_plugin'] = 'yoast';
+    $headers = ['Authorization' => 'Bearer '.$token['token']];
+
+    $GLOBALS['__agb_posts'][820] = new WP_Post([
+        'ID' => 820,
+        'post_type' => 'page',
+        'post_status' => 'publish',
+        'post_title' => 'Elementor Landing Page',
+        'post_content' => '<p>Check our coffee grinder guide before buying.</p>',
+    ]);
+    update_post_meta(820, '_elementor_edit_mode', 'builder');
+
+    $GLOBALS['__agb_posts'][821] = new WP_Post([
+        'ID' => 821,
+        'post_type' => 'page',
+        'post_status' => 'publish',
+        'post_title' => 'Beaver Builder Landing Page',
+        'post_content' => '<p>Check our espresso machine guide before buying.</p>',
+    ]);
+    update_post_meta(821, '_fl_builder_enabled', '1');
+
+    agb_assert_same('elementor', AnchorGenius_Bridge_Auth::detect_unsupported_builder(820), 'Elementor builder must be detected.');
+    agb_assert_same('beaver_builder', AnchorGenius_Bridge_Auth::detect_unsupported_builder(821), 'Beaver Builder must be detected.');
+
+    // REST /document returns HTTP 422 unsupported_builder for both builders.
+    $doc_el = AnchorGenius_Bridge_Rest_Controller::handle_document(new WP_REST_Request('/anchorgenius/v1/document', $headers, ['post_id' => 820]));
+    agb_assert_true(is_wp_error($doc_el) && $doc_el->get_error_code() === 'unsupported_builder', 'Elementor /document must refuse.');
+    agb_assert_same(422, $doc_el->get_error_data()['status'] ?? null, 'unsupported_builder must map to HTTP 422.');
+    agb_assert_true(str_contains($doc_el->get_error_message(), 'Elementor'), 'Error message must name Elementor.');
+
+    $doc_bb = AnchorGenius_Bridge_Rest_Controller::handle_document(new WP_REST_Request('/anchorgenius/v1/document', $headers, ['post_id' => 821]));
+    agb_assert_true(is_wp_error($doc_bb) && $doc_bb->get_error_code() === 'unsupported_builder', 'Beaver Builder /document must refuse.');
+    agb_assert_true(str_contains($doc_bb->get_error_message(), 'Beaver Builder'), 'Error message must name Beaver Builder.');
+
+    // Abilities execute_inspect_post refuses builder posts too.
+    $ab_el = AnchorGenius_Bridge_Abilities::execute_inspect_post(['post_id' => 820]);
+    agb_assert_true(is_wp_error($ab_el) && $ab_el->get_error_code() === 'unsupported_builder', 'Ability inspect-post must refuse Elementor posts.');
+
+    // create_or_reuse_link_draft refuses builder posts.
+    $draft_el = AnchorGenius_Bridge_Block_Patcher::create_link_draft(820, 'coffee grinder guide before buying.', 'coffee grinder guide', '/grinders');
+    agb_assert_same('unsupported_builder', $draft_el['code'] ?? null, 'Link draft on Elementor post must refuse with unsupported_builder.');
+    $draft_bb = AnchorGenius_Bridge_Block_Patcher::create_link_draft(821, 'espresso machine guide before buying.', 'espresso machine guide', '/espresso');
+    agb_assert_same('unsupported_builder', $draft_bb['code'] ?? null, 'Link draft on Beaver Builder post must refuse with unsupported_builder.');
+
+    // SEO metadata staging MUST STILL WORK on Elementor and Beaver Builder pages!
+    $meta_el = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(820, 'Elementor SEO Title', 'Elementor SEO description.');
+    agb_assert_true(! empty($meta_el['ok']), 'SEO meta staging must remain allowed on Elementor pages.');
+    $meta_bb = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(821, 'Beaver SEO Title', 'Beaver SEO description.');
+    agb_assert_true(! empty($meta_bb['ok']), 'SEO meta staging must remain allowed on Beaver Builder pages.');
+});
+
+agb_test('v2.1.1 H4: unsupported SEO plugin refuses staging/apply with HTTP 422 and updates /health capabilities', static function (): void {
+    $GLOBALS['__agb_current_user_id'] = 15;
+    $GLOBALS['__agb_user_caps'][15] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    AnchorGenius_Bridge_Auth::generate_token(15);
+    $GLOBALS['__agb_posts'][830] = new WP_Post([
+        'ID' => 830,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Plain WP Post',
+        'post_content' => '<p>Body copy.</p>',
+    ]);
+
+    // When no SEO plugin is active ('none'):
+    $GLOBALS['__agb_seo_plugin'] = 'none';
+    $health_none = AnchorGenius_Bridge_Rest_Controller::handle_health();
+    agb_assert_same('none', $health_none->data['seo_plugin'], '/health must report none.');
+    agb_assert_same(false, $health_none->data['capabilities']['meta_stage'], '/health meta_stage must be false when no SEO plugin is active.');
+    agb_assert_same('unsupported', $health_none->data['capabilities']['meta_apply'], '/health meta_apply must be unsupported when no SEO plugin is active.');
+
+    $rest_stage = AnchorGenius_Bridge_Rest_Controller::handle_stage_meta_draft(new WP_REST_Request('/anchorgenius/v1/drafts/meta', [], [
+        'post_id' => 830,
+        'meta_title' => 'Blocked Title',
+    ]));
+    agb_assert_true(is_wp_error($rest_stage) && $rest_stage->get_error_code() === 'seo_plugin_unsupported', 'Staging meta without SEO plugin must refuse.');
+    agb_assert_same(422, $rest_stage->get_error_data()['status'] ?? null, 'seo_plugin_unsupported must map to HTTP 422.');
+
+    // Stage with Yoast, then deactivate Yoast -> apply_staged_meta must refuse with seo_plugin_unsupported.
+    $GLOBALS['__agb_seo_plugin'] = 'yoast';
+    $health_yoast = AnchorGenius_Bridge_Rest_Controller::handle_health();
+    agb_assert_same(true, $health_yoast->data['capabilities']['meta_stage'], '/health meta_stage must be true when Yoast is active.');
+    agb_assert_same('admin_action', $health_yoast->data['capabilities']['meta_apply'], '/health meta_apply must be admin_action when Yoast is active.');
+    $staged = AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(830, 'Yoast Title', 'Yoast Desc', null, 'p830');
+    agb_assert_true(! empty($staged['ok']), 'Staging meta with Yoast must succeed.');
+
+    $GLOBALS['__agb_seo_plugin'] = 'none';
+    $apply_refused = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(830);
+    agb_assert_same('seo_plugin_unsupported', $apply_refused['code'] ?? null, 'Applying staged meta when SEO plugin was deactivated must refuse.');
+});
+
+agb_test('v2.1.1 H5 & L9: Apply checks post lock, preserves Multisite iframe/SVG under KSES, and hashes post-save content', static function (): void {
+    $GLOBALS['__agb_current_user_id'] = 16;
+    $GLOBALS['__agb_user_caps'][16] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    AnchorGenius_Bridge_Auth::generate_token(16);
+
+    $content = "<!-- wp:html -->\n<iframe src=\"https://player.example/1\"></iframe><svg viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>\n<!-- /wp:html -->\n\n"
+        ."<!-- wp:paragraph -->\n<p>First paragraph mentions coffee grinders clearly.</p>\n<!-- /wp:paragraph -->\n\n"
+        ."<!-- wp:paragraph -->\n<p>Second paragraph mentions gooseneck kettles clearly.</p>\n<!-- /wp:paragraph -->";
+
+    $GLOBALS['__agb_posts'][840] = new WP_Post([
+        'ID' => 840,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Multisite Rich Post',
+        'post_content' => $content,
+    ]);
+
+    $d1 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(840, 'First paragraph mentions coffee grinders clearly.', 'coffee grinders', '/grinders', null, 'ms1');
+    $d2 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(840, 'Second paragraph mentions gooseneck kettles clearly.', 'gooseneck kettles', '/kettles', null, 'ms2');
+    agb_assert_true(! empty($d1['ok']) && ! empty($d2['ok']), 'Both drafts should be created.');
+
+    // L9: Post lock by another editor refuses apply cleanly.
+    $GLOBALS['__agb_post_locks'][840] = 99;
+    $locked = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source((int) $d1['draft_post_id']);
+    agb_assert_same('post_locked', $locked['code'] ?? null, 'Locked post must fail closed with post_locked.');
+    unset($GLOBALS['__agb_post_locks'][840]);
+
+    // H5: Multisite site admin (user ID > 0 without unfiltered_html) preserves untouched <iframe> and <svg> during verified apply,
+    // AND post-save filter mutation is hashed from re-read saved post so sequential draft 2 still composes cleanly!
+    $GLOBALS['__agb_simulate_multisite_kses'] = true;
+    $GLOBALS['__agb_post_save_filter'] = static fn (string $c): string => str_contains($c, '<!-- wp-saved -->') ? $c : $c."\n<!-- wp-saved -->";
+
+    $a1 = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source((int) $d1['draft_post_id']);
+    agb_assert_true(! empty($a1['ok']), 'Multisite verified apply 1 must succeed.');
+    agb_assert_true((bool) $GLOBALS['__agb_kses_active'], 'KSES filters must be restored after apply.');
+    agb_assert_true(str_contains($GLOBALS['__agb_posts'][840]->post_content, '<iframe src="https://player.example/1"></iframe>'), 'Untouched iframe must survive Multisite apply.');
+    agb_assert_true(str_contains($GLOBALS['__agb_posts'][840]->post_content, '<svg viewBox="0 0 10 10">'), 'Untouched SVG must survive Multisite apply.');
+    agb_assert_same(
+        AnchorGenius_Bridge_Block_Patcher::compute_revision($GLOBALS['__agb_posts'][840]->post_content),
+        get_post_meta(840, AnchorGenius_Bridge_Block_Patcher::META_LAST_APPLIED_REVISION, true),
+        'META_LAST_APPLIED_REVISION must hash the actual re-read post_content after save.'
+    );
+
+    $a2 = AnchorGenius_Bridge_Block_Patcher::apply_draft_to_source((int) $d2['draft_post_id']);
+    agb_assert_true(! empty($a2['ok']), 'Sequential draft 2 must compose cleanly using post-save revision hash.');
+});
+
+agb_test('v2.1.1 H6: X-Bridge-Token takes precedence over Authorization Bearer and test_connection checks local + remote health', static function (): void {
+    $GLOBALS['__agb_user_caps'][17] = ['edit_posts' => [-1], 'manage_options' => [-1]];
+    $generated = AnchorGenius_Bridge_Auth::generate_token(17);
+    $token = $generated['token'];
+
+    // X-Bridge-Token succeeds even when an unrelated JWT Authorization header is present!
+    $jwt_conflict_req = new WP_REST_Request('/anchorgenius/v1/health', [
+        'Authorization' => 'Bearer eyJhbGciOiJIUzI1NiJ9.jwt.payload',
+        'X-Bridge-Token' => $token,
+    ]);
+    agb_assert_same(true, AnchorGenius_Bridge_Auth::authorize_rest_request($jwt_conflict_req), 'X-Bridge-Token must authenticate ahead of Authorization header.');
+
+    // test_connection fails when webhook/integration config is missing.
+    $incomplete = AnchorGenius_Bridge_Connect::test_connection();
+    agb_assert_same(false, $incomplete['ok'], 'Incomplete config must fail test_connection.');
+
+    // Configure full connection and verify remote 200 -> healthy (no secret leakage).
+    $secret = '0123456789abcdef0123456789abcdef';
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_INTEGRATION_ID, '55');
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL, 'https://anchorgenius.com/api/v1/webhooks/wordpress/55');
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET, $secret);
+    $GLOBALS['__agb_seo_plugin'] = 'yoast';
+    $GLOBALS['__agb_safe_post_responses'][] = ['response' => ['code' => 200], 'body' => '{"matched":false}'];
+
+    $healthy = AnchorGenius_Bridge_Connect::test_connection();
+    agb_assert_same(true, $healthy['ok'], 'Valid connection with remote 200 must pass test_connection.');
+    agb_assert_true(! str_contains($healthy['message'], $token) && ! str_contains($healthy['message'], $secret), 'test_connection notice must never leak bearer token or webhook secret.');
+
+    // Remote 401 -> actionable Reconnect failure.
+    $GLOBALS['__agb_safe_post_responses'][] = ['response' => ['code' => 401], 'body' => '{"message":"Invalid signature"}'];
+    $unauth = AnchorGenius_Bridge_Connect::test_connection();
+    agb_assert_same(false, $unauth['ok'], 'Remote 401 must fail test_connection.');
+    agb_assert_true(str_contains($unauth['message'], 'Reconnect'), 'Remote 401 message must advise Reconnect.');
+});
+
+agb_test('v2.1.1 M3/M5/M6: SEO meta emits active-only patch IDs, clears cache + fires hook, and detects human-edit conflicts with Current vs Proposed UI', static function (): void {
+    $GLOBALS['__agb_current_user_id'] = 18;
+    $GLOBALS['__agb_user_caps'][18] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    AnchorGenius_Bridge_Auth::generate_token(18);
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_URL, 'https://anchorgenius.com/api/v1/webhooks/wordpress/19');
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET, '0123456789abcdef0123456789abcdef');
+    $GLOBALS['__agb_seo_plugin'] = 'yoast';
+
+    $GLOBALS['__agb_posts'][850] = new WP_Post([
+        'ID' => 850,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_title' => 'Grinder Maintenance',
+        'post_content' => '<p>Keep burrs clean.</p>',
+    ]);
+    update_post_meta(850, '_yoast_wpseo_title', 'Original Yoast Title');
+    update_post_meta(850, '_yoast_wpseo_metadesc', 'Original Yoast Desc');
+
+    // M3: Stage Title A (961), supersede with Title B (962), then stage Desc (963).
+    AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(850, 'Title A Superseded', null, null, '961');
+    AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(850, 'Title B Winner', null, null, '962');
+    AnchorGenius_Bridge_Seo_Meta::stage_meta_draft(850, null, 'Fresh Description', null, '963');
+
+    // M6: Human edits live title -> conflict must block apply and show Current vs Proposed + Conflict badge!
+    update_post_meta(850, '_yoast_wpseo_title', 'Human Edited Live Title');
+    $conflict = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(850);
+    agb_assert_same('source_modified_conflict', $conflict['code'] ?? null, 'Human edit to live SEO title must trigger source_modified_conflict.');
+    agb_assert_same('Human Edited Live Title', get_post_meta(850, '_yoast_wpseo_title', true), 'Human SEO title edit must NOT be overwritten.');
+
+    ob_start();
+    AnchorGenius_Bridge_Proposals_Admin::render_inbox_page();
+    $inbox_html = (string) ob_get_clean();
+    agb_assert_true(str_contains($inbox_html, 'Current Title:'), 'Inbox must show Current Title.');
+    agb_assert_true(str_contains($inbox_html, 'Human Edited Live Title'), 'Inbox must display current live title.');
+    agb_assert_true(str_contains($inbox_html, 'Title B Winner'), 'Inbox must display proposed title.');
+    agb_assert_true(str_contains($inbox_html, 'Conflict: Original Edited'), 'Inbox must display Conflict badge for edited SEO meta.');
+
+    anchorgenius_bridge_apply_form_queue(null, true);
+    ob_start();
+    anchorgenius_bridge_render_review_meta_box($GLOBALS['__agb_posts'][850]);
+    $box_html = (string) ob_get_clean();
+    agb_assert_true(str_contains($box_html, 'Conflict: Original Edited'), 'Post review meta box must show Conflict badge for edited SEO meta.');
+    agb_assert_true(str_contains($box_html, 'Current Title:'), 'Post review meta box must show Current Title.');
+    agb_assert_true(! str_contains($box_html, 'Apply Staged SEO Meta'), 'Conflicted SEO meta box must hide Apply button.');
+
+    // Restore live title to match base snapshot -> apply succeeds, emits ONLY 962 & 963 (NEVER 961!), clears cache, fires action!
+    update_post_meta(850, '_yoast_wpseo_title', 'Original Yoast Title');
+    $applied = AnchorGenius_Bridge_Seo_Meta::apply_staged_meta(850);
+    agb_assert_true(! empty($applied['ok']), 'Unconflicted staged meta apply must succeed.');
+    agb_assert_same(['962', '963'], $applied['patch_ids'], 'Superseded Title A patch ID 961 must NEVER be emitted as merged.');
+    agb_assert_same(2, count($GLOBALS['__agb_safe_posts']), 'Exactly 2 webhooks must fire (962 and 963).');
+    $pids = array_map(static fn (array $r): mixed => json_decode((string) $r['args']['body'], true)['patch_id'] ?? null, $GLOBALS['__agb_safe_posts']);
+    agb_assert_same(['962', '963'], $pids, 'Webhook patch_ids must contain only active 962 and 963.');
+    agb_assert_true(in_array(850, $GLOBALS['__agb_cleaned_post_caches'], true), 'clean_post_cache() must be called after SEO meta apply.');
+    $fired_hooks = array_column($GLOBALS['__agb_actions_fired'], 'hook');
+    agb_assert_true(in_array('anchorgenius_bridge_seo_meta_applied', $fired_hooks, true), 'anchorgenius_bridge_seo_meta_applied action must fire.');
+});
+
+agb_test('v2.1.1 M7: linked drafts inherit source post author, inbox batch-loads sources without N+1, and paginates 25 per page', static function (): void {
+    $GLOBALS['__agb_user_caps'][9] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    $GLOBALS['__agb_user_caps'][42] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    update_option(AnchorGenius_Bridge_Auth::OPTION_SERVICE_USER_ID, 9);
+    $GLOBALS['__agb_current_user_id'] = 0;
+
+    // Author ownership: post authored by 42 -> draft inherits post_author 42; post_author 0 -> falls back to service user 9.
+    $GLOBALS['__agb_posts'][860] = new WP_Post([
+        'ID' => 860,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_author' => 42,
+        'post_title' => 'Author 42 Post',
+        'post_content' => '<p>Check our coffee grinder guide here.</p>',
+    ]);
+    $GLOBALS['__agb_posts'][861] = new WP_Post([
+        'ID' => 861,
+        'post_type' => 'post',
+        'post_status' => 'publish',
+        'post_author' => 0,
+        'post_title' => 'Zero Author Post',
+        'post_content' => '<p>Check our espresso machine guide here.</p>',
+    ]);
+
+    $d_author = AnchorGenius_Bridge_Block_Patcher::create_link_draft(860, 'coffee grinder guide here.', 'coffee grinder guide', '/grinders');
+    $d_fallback = AnchorGenius_Bridge_Block_Patcher::create_link_draft(861, 'espresso machine guide here.', 'espresso machine guide', '/espresso');
+    agb_assert_same(42, get_post((int) $d_author['draft_post_id'])->post_author, 'Linked draft must inherit source post_author 42.');
+    agb_assert_same(9, get_post((int) $d_fallback['draft_post_id'])->post_author, 'Zero post_author must fall back to service user 9.');
+
+    // Create 28 more linked drafts (total 30) to test batch loading and 25-per-page pagination.
+    for ($i = 1; $i <= 28; $i++) {
+        $src_id = 900 + $i;
+        $GLOBALS['__agb_posts'][$src_id] = new WP_Post([
+            'ID' => $src_id,
+            'post_type' => 'post',
+            'post_status' => 'publish',
+            'post_author' => 42,
+            'post_title' => 'Batch Post '.$i,
+            'post_content' => '<p>Unique paragraph '.$i.' about burr calibration.</p>',
+        ]);
+        $created = AnchorGenius_Bridge_Block_Patcher::create_link_draft($src_id, 'Unique paragraph '.$i.' about burr calibration.', 'burr calibration', '/burrs');
+        agb_assert_true(! empty($created['ok']), 'Batch setup draft '.$i.' must succeed.');
+    }
+
+    $GLOBALS['__agb_current_user_id'] = 42;
+    $GLOBALS['__agb_get_posts_calls'] = [];
+    $GLOBALS['__agb_get_post_calls'] = 0;
+
+    $all_drafts = AnchorGenius_Bridge_Proposals_Admin::get_pending_link_drafts();
+    agb_assert_same(30, count($all_drafts), 'All 30 editable drafts must be returned.');
+    agb_assert_same(0, $GLOBALS['__agb_get_post_calls'], 'Source posts must be batch-loaded via post__in with zero N+1 get_post() calls.');
+    $used_post_in = false;
+    foreach ($GLOBALS['__agb_get_posts_calls'] as $call) {
+        if (! empty($call['post__in']) && count($call['post__in']) === 30) {
+            $used_post_in = true;
+        }
+    }
+    agb_assert_true($used_post_in, 'get_pending_link_drafts() must batch-load all 30 source posts in a single post__in query.');
+
+    $_GET['ag_page'] = '1';
+    ob_start();
+    AnchorGenius_Bridge_Proposals_Admin::render_inbox_page();
+    $page1_html = (string) ob_get_clean();
+    agb_assert_true(str_contains($page1_html, 'Pending Internal Link Drafts (30)'), 'Heading must show accurate total count (30).');
+    agb_assert_same(25, substr_count($page1_html, 'value="anchorgenius_dismiss_draft"'), 'Page 1 must render exactly 25 draft rows.');
+    agb_assert_true(str_contains($page1_html, 'ag_page=2'), 'Page 1 must render Next link to ag_page=2.');
+
+    $_GET['ag_page'] = '2';
+    ob_start();
+    AnchorGenius_Bridge_Proposals_Admin::render_inbox_page();
+    $page2_html = (string) ob_get_clean();
+    agb_assert_same(5, substr_count($page2_html, 'value="anchorgenius_dismiss_draft"'), 'Page 2 must render remaining 5 draft rows.');
+    agb_assert_true(str_contains($page2_html, 'ag_page=1'), 'Page 2 must render Previous link to ag_page=1.');
+});
+
+agb_test('v2.1.1 M8/M9/M1/L2/L3: Connect preserves insights opt-out on Reconnect, enforces HTTPS, and URL-encodes rest_url with &', static function (): void {
+    $GLOBALS['__agb_user_caps'][30] = ['manage_options' => [-1], 'edit_posts' => [-1]];
+    $GLOBALS['__agb_current_user_id'] = 30;
+
+    // L3: rest_url containing '&' must not be truncated by add_query_arg()!
+    $GLOBALS['__agb_rest_url_base'] = 'https://example.com/?rest_route=/&lang=en&ns=';
+    $connect_url = AnchorGenius_Bridge_Connect::create_connect_url(30);
+    $parsed = [];
+    parse_str((string) parse_url($connect_url, PHP_URL_QUERY), $parsed);
+    agb_assert_same(
+        'https://example.com/?rest_route=/&lang=en&ns=anchorgenius/v1',
+        $parsed['rest_url'] ?? null,
+        'rest_url containing & must be rawurlencode-protected and survive query parsing intact.'
+    );
+    agb_assert_same(
+        'https://example.com/wp-admin/admin.php?page=anchorgenius-bridge-settings',
+        $parsed['return_url'] ?? null,
+        'return_url must point to anchorgenius-bridge-settings.'
+    );
+
+    // M8: Admin disables insights ('0'), then Reconnect completes -> must preserve '0'!
+    update_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_ENABLED, '0');
+    $GLOBALS['__agb_safe_post_responses'][] = [
+        'response' => ['code' => 200],
+        'body' => json_encode([
+            'ok' => true,
+            'integration_id' => 78,
+            'webhook_url' => 'https://anchorgenius.com/api/v1/webhooks/wordpress/78',
+        ]),
+    ];
+    $reconnect = AnchorGenius_Bridge_Connect::complete_handshake('code_re', (string) $parsed['state'], 30);
+    agb_assert_true(! empty($reconnect['ok']), 'Reconnect handshake must succeed.');
+    agb_assert_same('0', get_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_ENABLED), 'Reconnect must preserve explicit insights opt-out (0).');
+
+    // Disconnect deletes OPTION_INSIGHTS_ENABLED, so fresh Connect afterwards defaults back to '1'.
+    AnchorGenius_Bridge_Connect::disconnect();
+    $fresh_url = AnchorGenius_Bridge_Connect::create_connect_url(30);
+    $parsed2 = [];
+    parse_str((string) parse_url($fresh_url, PHP_URL_QUERY), $parsed2);
+    $GLOBALS['__agb_safe_post_responses'][] = [
+        'response' => ['code' => 200],
+        'body' => json_encode([
+            'ok' => true,
+            'integration_id' => 79,
+            'webhook_url' => 'https://anchorgenius.com/api/v1/webhooks/wordpress/79',
+        ]),
+    ];
+    $fresh = AnchorGenius_Bridge_Connect::complete_handshake('code_fresh', (string) $parsed2['state'], 30);
+    agb_assert_true(! empty($fresh['ok']), 'Fresh Connect after Disconnect must succeed.');
+    agb_assert_same('1', get_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_ENABLED), 'Fresh Connect after Disconnect must default insights to 1.');
+
+    // M1: handshake_request_failed must not claim "No credentials were saved".
+    $timeout_msg = AnchorGenius_Bridge_Connect::describe_error('handshake_request_failed');
+    agb_assert_true(! str_contains($timeout_msg, 'No credentials were saved'), 'Timeout error must not falsely claim no credentials were saved.');
+    agb_assert_true(str_contains($timeout_msg, 'Integrations screen'), 'Timeout error must direct admin to check AnchorGenius Integrations screen.');
+
+    // L2: is_site_https_ready requires HTTPS on both transport and home_url().
+    $GLOBALS['__agb_is_ssl'] = true;
+    $GLOBALS['__agb_home_url'] = 'http://example.com/';
+    agb_assert_same(false, AnchorGenius_Bridge_Connect::is_site_https_ready(), 'http:// home_url must fail is_site_https_ready().');
+    $GLOBALS['__agb_allow_insecure'] = true;
+    agb_assert_same(true, AnchorGenius_Bridge_Connect::is_site_https_ready(), 'Explicit allow_insecure_http filter must opt in for local dev.');
+    agb_assert_true(str_contains(AnchorGenius_Bridge_Connect::describe_error('https_required'), 'HTTPS is required'), 'https_required error must have clear guidance.');
+});
+
+agb_test('v2.1.1 M10/M11/M12/M13: Abilities MCP meta, REST no-store headers, uninstall cleanup, and insights 60s failure cache + 401/429 messages', static function (): void {
+    // M10: All 3 abilities declare meta.mcp.public = true.
+    $defs = AnchorGenius_Bridge_Abilities::ability_definitions();
+    agb_assert_same(3, count($defs), 'Exactly 3 abilities must be defined.');
+    foreach ($defs as $name => $def) {
+        agb_assert_same(true, $def['meta']['mcp']['public'] ?? null, "Ability {$name} must set meta.mcp.public = true.");
+    }
+
+    // M11: REST responses include Cache-Control: no-store and Pragma: no-cache.
+    $health_res = AnchorGenius_Bridge_Rest_Controller::handle_health();
+    $headers = $health_res->get_headers();
+    agb_assert_same('no-store, no-cache, must-revalidate, max-age=0', $headers['Cache-Control'] ?? null, 'REST response must set no-store Cache-Control header.');
+    agb_assert_same('no-cache', $headers['Pragma'] ?? null, 'REST response must set Pragma: no-cache header.');
+
+    // M13: Insights 60s failure cache & distinct 401/429 messages.
+    $post = new WP_Post(['ID' => 870, 'post_type' => 'post', 'post_status' => 'publish', 'post_title' => 'Outage Test', 'post_content' => '<p>Body.</p>']);
+    $GLOBALS['__agb_posts'][870] = $post;
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_INTEGRATION_ID, '89');
+    update_option(AnchorGenius_Bridge_Webhook::OPTION_WEBHOOK_SECRET, '0123456789abcdef0123456789abcdef');
+    update_option(AnchorGenius_Bridge_Connect::OPTION_INSIGHTS_ENABLED, '1');
+
+    // HTTP 401 -> cached in failure transient, second non-forced call makes ZERO extra HTTP calls!
+    $GLOBALS['__agb_safe_post_responses'][] = ['response' => ['code' => 401], 'body' => '{"message":"Unauthorized"}'];
+    $err_401 = AnchorGenius_Bridge_Insights::fetch_for_post($post, false);
+    agb_assert_same(false, $err_401['ok'], '401 must return ok=false.');
+    agb_assert_true(str_contains($err_401['message'], 'AnchorGenius -> Settings and click Reconnect'), '401 must show actionable Reconnect message.');
+    agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'First 401 issues 1 HTTP request.');
+
+    $err_401_cached = AnchorGenius_Bridge_Insights::fetch_for_post($post, false);
+    agb_assert_same(true, $err_401_cached['cached'] ?? null, 'Second call within 60s must hit failure cache.');
+    agb_assert_same(1, count($GLOBALS['__agb_safe_posts']), 'Cached failure must make ZERO additional HTTP calls.');
+
+    // Force refresh bypasses failure cache -> HTTP 429 returns rate-limit message.
+    $GLOBALS['__agb_safe_post_responses'][] = ['response' => ['code' => 429], 'body' => '{"message":"Too Many Requests"}'];
+    $err_429 = AnchorGenius_Bridge_Insights::fetch_for_post($post, true);
+    agb_assert_same(2, count($GLOBALS['__agb_safe_posts']), 'Force refresh must bypass failure cache.');
+    agb_assert_same('Insights rate limit reached. Try refreshing in a minute.', $err_429['message'], '429 must return clear rate limit message.');
+
+    // M12: uninstall.php deletes plugin options and trashes linked drafts only (never published posts or normal drafts!).
+    $GLOBALS['__agb_posts'][871] = new WP_Post(['ID' => 871, 'post_type' => 'post', 'post_status' => 'publish', 'post_title' => 'Published Post']);
+    $GLOBALS['__agb_posts'][872] = new WP_Post(['ID' => 872, 'post_type' => 'post', 'post_status' => 'draft', 'post_title' => 'Linked SEO Draft']);
+    update_post_meta(872, AnchorGenius_Bridge_Block_Patcher::META_SOURCE_POST, 871);
+    $GLOBALS['__agb_posts'][873] = new WP_Post(['ID' => 873, 'post_type' => 'post', 'post_status' => 'draft', 'post_title' => 'Normal Human Draft']);
+
+    if (! defined('WP_UNINSTALL_PLUGIN')) {
+        define('WP_UNINSTALL_PLUGIN', 'anchorgenius-bridge/anchorgenius-bridge.php');
+    }
+    require __DIR__.'/../uninstall.php';
+
+    agb_assert_same('', (string) get_option(AnchorGenius_Bridge_Webhook::OPTION_INTEGRATION_ID, ''), 'uninstall.php must delete plugin options.');
+    agb_assert_same('publish', $GLOBALS['__agb_posts'][871]->post_status, 'uninstall.php must NEVER touch published posts.');
+    agb_assert_same('trash', $GLOBALS['__agb_posts'][872]->post_status, 'uninstall.php must move linked SEO draft copies to Trash.');
+    agb_assert_same('draft', $GLOBALS['__agb_posts'][873]->post_status, 'uninstall.php must NEVER touch normal user drafts.');
+});
+
+agb_test('v2.1.1 L1/L4/UX: data-href/data-rel safety, $1 URL backreference safety, CPT retry dedup, and Plugins Settings link', static function (): void {
+    // L1: data-href & data-rel untouched; target URL containing $1 and $2 preserved verbatim!
+    $html = '<p>Read our <a data-href="https://wrong.example" href="https://old.example" data-rel="keep-me" rel="nofollow">grinder guide</a> now.</p>';
+    $updated = AnchorGenius_Bridge_Block_Patcher::patch_link_update($html, [
+        'before_excerpt' => 'Read our grinder guide now.',
+        'existing_href' => 'https://old.example',
+        'target_url' => 'https://new.example/deals/$1/tier/$2',
+        'rel' => '',
+    ]);
+    agb_assert_true(! empty($updated['ok']), 'Update on link with data-href and $1 target URL must succeed.');
+    agb_assert_same(
+        '<p>Read our <a data-href="https://wrong.example" href="https://new.example/deals/$1/tier/$2" data-rel="keep-me">grinder guide</a> now.</p>',
+        (string) $updated['content'],
+        'data-href/data-rel must stay untouched, real href must keep literal $1/$2, and real rel must be removed.'
+    );
+
+    // L4: CPT retry deduplication passes exact post_type rather than "any".
+    $GLOBALS['__agb_public_post_types'] = ['post', 'page', 'book'];
+    update_option(AnchorGenius_Bridge_Auth::OPTION_POST_TYPES, ['post', 'page', 'book']);
+    update_option(AnchorGenius_Bridge_Auth::OPTION_SERVICE_USER_ID, 7);
+    $GLOBALS['__agb_user_caps'][7] = ['edit_post' => [-1], 'edit_posts' => [-1]];
+    $GLOBALS['__agb_posts'][880] = new WP_Post([
+        'ID' => 880,
+        'post_type' => 'book',
+        'post_status' => 'publish',
+        'post_title' => 'Coffee Book',
+        'post_content' => '<p>Check our burr grinder chapter today.</p>',
+    ]);
+
+    $cpt_d1 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(880, 'Check our burr grinder chapter today.', 'burr grinder chapter', '/burrs', null, 'cpt_p1');
+    agb_assert_true(! empty($cpt_d1['ok']), 'First CPT draft must succeed.');
+    $GLOBALS['__agb_get_posts_calls'] = [];
+    $cpt_d2 = AnchorGenius_Bridge_Block_Patcher::create_link_draft(880, 'Check our burr grinder chapter today.', 'burr grinder chapter', '/burrs', null, 'cpt_p1');
+    agb_assert_same(true, $cpt_d2['idempotent_reuse'] ?? null, 'CPT retry must reuse existing draft.');
+    agb_assert_same('book', $GLOBALS['__agb_get_posts_calls'][0]['post_type'] ?? null, 'find_existing_draft_by_patch_id must query the source post_type.');
+
+    // UX: Plugins screen Settings action link.
+    $links = anchorgenius_bridge_add_plugin_action_links(['<a href="#">Deactivate</a>']);
+    agb_assert_true(str_contains($links[0], 'page=anchorgenius-bridge-settings'), 'First plugin action link must point to AnchorGenius Settings.');
 });
 
 if (realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? '')) === realpath(__FILE__)) {

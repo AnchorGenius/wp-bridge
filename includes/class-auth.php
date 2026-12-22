@@ -153,10 +153,21 @@ class AnchorGenius_Bridge_Auth
     }
 
     /**
-     * Extracts the bearer token from the standard Authorization: Bearer header only.
+     * Extracts the bearer token from X-Bridge-Token (for compatibility with JWT plugins
+     * that intercept Authorization) or falls back to the standard Authorization: Bearer header.
      */
     public static function extract_token(WP_REST_Request $request): ?string
     {
+        $bridge_token = $request->get_header('x-bridge-token');
+
+        if (is_string($bridge_token)) {
+            $trimmed = trim($bridge_token);
+
+            if ($trimmed !== '') {
+                return $trimmed;
+            }
+        }
+
         $auth = $request->get_header('authorization');
 
         if (is_string($auth) && preg_match('/^\s*Bearer\s+(\S+)\s*$/i', $auth, $matches) === 1) {
@@ -244,7 +255,7 @@ class AnchorGenius_Bridge_Auth
     public static function consume_fixed_window_bucket(string $namespace, string $subject, int $max_requests): bool
     {
         $window = (int) floor(time() / self::RATE_LIMIT_WINDOW_SECONDS);
-        $bucket = 'agb_rl_'.$namespace.'_'.$window.'_'.substr(hash('sha256', $subject), 0, 16);
+        $bucket = 'anchorgenius_rl_'.$namespace.'_'.$window.'_'.substr(hash('sha256', $subject), 0, 16);
         $count = (int) get_transient($bucket);
 
         if ($count >= $max_requests) {
@@ -266,6 +277,41 @@ class AnchorGenius_Bridge_Auth
         return self::is_post_type_allowed((string) $post->post_type)
             && (string) $post->post_status === 'publish'
             && (string) $post->post_password === '';
+    }
+
+    /**
+     * Detects whether a post is managed by a visual page builder whose serialized layout metadata
+     * would become desynchronized if post_content were patched directly.
+     */
+    public static function detect_unsupported_builder(int $post_id): ?string
+    {
+        if ((string) get_post_meta($post_id, '_elementor_edit_mode', true) === 'builder') {
+            return 'elementor';
+        }
+
+        if (in_array((string) get_post_meta($post_id, '_fl_builder_enabled', true), ['1', 'true'], true)) {
+            return 'beaver_builder';
+        }
+
+        return null;
+    }
+
+    /**
+     * Returns a clear refusal message naming the detected unsupported page builder.
+     */
+    public static function unsupported_builder_message(string $builder): string
+    {
+        $label = match ($builder) {
+            'elementor' => 'Elementor',
+            'beaver_builder' => 'Beaver Builder',
+            default => $builder,
+        };
+
+        return sprintf(
+            'This post is built with %s. Automatic content inspection and link patching are disabled for %s posts to protect builder layout data (SEO metadata staging remains supported).',
+            $label,
+            $label
+        );
     }
 
     /**

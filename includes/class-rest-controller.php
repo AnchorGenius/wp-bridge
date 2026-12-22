@@ -183,6 +183,28 @@ class AnchorGenius_Bridge_Rest_Controller
                 ],
             ]
         );
+
+        register_rest_route(
+            self::NAMESPACE,
+            '/admin/insights',
+            [
+                'methods' => WP_REST_Server::READABLE,
+                'callback' => [self::class, 'handle_admin_insights'],
+                'permission_callback' => [self::class, 'authorize_admin_insights_request'],
+                'args' => [
+                    'post_id' => [
+                        'required' => true,
+                        'type' => 'integer',
+                        'sanitize_callback' => 'absint',
+                    ],
+                    'refresh' => [
+                        'required' => false,
+                        'type' => 'boolean',
+                        'default' => false,
+                    ],
+                ],
+            ]
+        );
     }
 
     /**
@@ -190,7 +212,10 @@ class AnchorGenius_Bridge_Rest_Controller
      */
     public static function handle_health(): WP_REST_Response
     {
-        return new WP_REST_Response(
+        $seo_plugin = AnchorGenius_Bridge_Seo_Meta::detect_active_plugin();
+        $seo_supported = $seo_plugin !== 'none';
+
+        return self::json_response(
             [
                 'protocol_version' => '2.0',
                 'cms' => 'wordpress',
@@ -198,7 +223,7 @@ class AnchorGenius_Bridge_Rest_Controller
                 'plugin_version' => ANCHORGENIUS_BRIDGE_VERSION,
                 'wp_version' => (string) get_bloginfo('version'),
                 'php_version' => PHP_VERSION,
-                'seo_plugin' => AnchorGenius_Bridge_Seo_Meta::detect_active_plugin(),
+                'seo_plugin' => $seo_plugin,
                 'draft_strategy' => 'linked_draft',
                 'content_formats' => ['gutenberg', 'classic_html'],
                 'supported_post_types' => AnchorGenius_Bridge_Auth::allowed_post_types(),
@@ -209,8 +234,8 @@ class AnchorGenius_Bridge_Rest_Controller
                     'link_update' => true,
                     'link_remove' => true,
                     'rel_update' => true,
-                    'meta_stage' => true,
-                    'meta_apply' => 'admin_action',
+                    'meta_stage' => $seo_supported,
+                    'meta_apply' => $seo_supported ? 'admin_action' : 'unsupported',
                     'revision_guard' => true,
                     'publish_webhook' => true,
                 ],
@@ -243,7 +268,7 @@ class AnchorGenius_Bridge_Rest_Controller
         $meta = AnchorGenius_Bridge_Seo_Meta::read_post_meta((int) $post->ID);
         $has_blocks = function_exists('has_blocks') ? (bool) has_blocks((string) $post->post_content) : false;
 
-        return new WP_REST_Response(
+        return self::json_response(
             [
                 'document_id' => (string) $post->ID,
                 'post_id' => (int) $post->ID,
@@ -286,7 +311,17 @@ class AnchorGenius_Bridge_Rest_Controller
             );
         }
 
-        return new WP_REST_Response(AnchorGenius_Bridge_Block_Patcher::extract_document($post), 200);
+        $builder = AnchorGenius_Bridge_Auth::detect_unsupported_builder((int) $post->ID);
+
+        if ($builder !== null) {
+            return self::error_response([
+                'code' => 'unsupported_builder',
+                'message' => AnchorGenius_Bridge_Auth::unsupported_builder_message($builder),
+                'builder' => $builder,
+            ]);
+        }
+
+        return self::json_response(AnchorGenius_Bridge_Block_Patcher::extract_document($post), 200);
     }
 
     /**
@@ -337,7 +372,7 @@ class AnchorGenius_Bridge_Rest_Controller
 
         unset($result['ok']);
 
-        return new WP_REST_Response($result, ! empty($result['idempotent_reuse']) ? 200 : 201);
+        return self::json_response($result, ! empty($result['idempotent_reuse']) ? 200 : 201);
     }
 
     /**
@@ -394,7 +429,67 @@ class AnchorGenius_Bridge_Rest_Controller
 
         unset($result['ok']);
 
-        return new WP_REST_Response($result, ! empty($result['idempotent_reuse']) ? 200 : 201);
+        return self::json_response($result, ! empty($result['idempotent_reuse']) ? 200 : 201);
+    }
+
+    /**
+     * Strict logged-in wp-admin permission callback for GET /anchorgenius/v1/admin/insights.
+     *
+     * Never permits bearer tokens or anonymous callers. Requires a logged-in WordPress user
+     * holding edit_post on the requested post ID.
+     */
+    public static function authorize_admin_insights_request(WP_REST_Request $request): bool
+    {
+        if (! function_exists('is_user_logged_in') || ! is_user_logged_in()) {
+            return false;
+        }
+
+        $post_id = absint($request->get_param('post_id'));
+
+        if ($post_id <= 0) {
+            return false;
+        }
+
+        return function_exists('current_user_can') && current_user_can('edit_post', $post_id);
+    }
+
+    /**
+     * GET /anchorgenius/v1/admin/insights?post_id=<id>&refresh=<bool>
+     *
+     * @return WP_REST_Response|WP_Error
+     */
+    public static function handle_admin_insights(WP_REST_Request $request)
+    {
+        $post_id = absint($request->get_param('post_id'));
+        $post = $post_id > 0 ? get_post($post_id) : null;
+
+        if (! $post instanceof WP_Post) {
+            return new WP_Error(
+                'post_not_found',
+                'Post was not found.',
+                ['status' => 404]
+            );
+        }
+
+        $refresh = filter_var($request->get_param('refresh'), FILTER_VALIDATE_BOOLEAN);
+        $result = AnchorGenius_Bridge_Insights::fetch_for_post($post, $refresh);
+
+        return self::json_response($result, 200);
+    }
+
+    /**
+     * Wraps a REST JSON payload with strict no-store cache headers so page caches and CDNs
+     * never cache authenticated bridge or editor-insights responses.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private static function json_response(array $data, int $status = 200): WP_REST_Response
+    {
+        $response = new WP_REST_Response($data, $status);
+        $response->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        $response->header('Pragma', 'no-cache');
+
+        return $response;
     }
 
     /**
@@ -441,6 +536,10 @@ class AnchorGenius_Bridge_Rest_Controller
 
         if (isset($result['current_revision']) && is_string($result['current_revision'])) {
             $data['current_revision'] = $result['current_revision'];
+        }
+
+        if (isset($result['builder']) && is_string($result['builder'])) {
+            $data['builder'] = $result['builder'];
         }
 
         return new WP_Error($code, $message, $data);

@@ -43,17 +43,14 @@ class AnchorGenius_Bridge_Abilities
     }
 
     /**
-     * Registers AnchorGenius abilities delegating to Block_Patcher and Seo_Meta.
+     * Returns the structured ability definitions registered with WordPress 6.9+ Abilities API.
+     *
+     * @return array<string, array<string, mixed>>
      */
-    public static function register_abilities(): void
+    public static function ability_definitions(): array
     {
-        if (! function_exists('wp_register_ability')) {
-            return;
-        }
-
-        wp_register_ability(
-            'anchorgenius/inspect-post',
-            [
+        return [
+            'anchorgenius/inspect-post' => [
                 'label' => 'Inspect Published Post Document',
                 'description' => 'Returns bounded prose blocks, existing links, SEO fields, and content SHA-256 revision hash for an eligible published post.',
                 'category' => self::CATEGORY_SLUG,
@@ -84,18 +81,17 @@ class AnchorGenius_Bridge_Abilities
                 'permission_callback' => [self::class, 'check_permission'],
                 'meta' => [
                     'show_in_rest' => true,
+                    'mcp' => [
+                        'public' => true,
+                    ],
                     'annotations' => [
                         'readonly' => true,
                         'destructive' => false,
                         'idempotent' => true,
                     ],
                 ],
-            ]
-        );
-
-        wp_register_ability(
-            'anchorgenius/propose-link-draft',
-            [
+            ],
+            'anchorgenius/propose-link-draft' => [
                 'label' => 'Propose Internal Link Draft',
                 'description' => 'Creates an idempotent linked WordPress draft with a fail-closed link insert, update, or removal inside a unique prose excerpt.',
                 'category' => self::CATEGORY_SLUG,
@@ -174,18 +170,17 @@ class AnchorGenius_Bridge_Abilities
                 'permission_callback' => [self::class, 'check_permission'],
                 'meta' => [
                     'show_in_rest' => true,
+                    'mcp' => [
+                        'public' => true,
+                    ],
                     'annotations' => [
                         'readonly' => false,
                         'destructive' => false,
                         'idempotent' => true,
                     ],
                 ],
-            ]
-        );
-
-        wp_register_ability(
-            'anchorgenius/propose-meta-draft',
-            [
+            ],
+            'anchorgenius/propose-meta-draft' => [
                 'label' => 'Propose SEO Meta Draft',
                 'description' => 'Stages a sanitized SEO title or meta description for Yoast SEO, Rank Math, SEOPress, or The SEO Framework.',
                 'category' => self::CATEGORY_SLUG,
@@ -234,14 +229,31 @@ class AnchorGenius_Bridge_Abilities
                 'permission_callback' => [self::class, 'check_permission'],
                 'meta' => [
                     'show_in_rest' => true,
+                    'mcp' => [
+                        'public' => true,
+                    ],
                     'annotations' => [
                         'readonly' => false,
                         'destructive' => false,
                         'idempotent' => true,
                     ],
                 ],
-            ]
-        );
+            ],
+        ];
+    }
+
+    /**
+     * Registers AnchorGenius abilities delegating to Block_Patcher and Seo_Meta.
+     */
+    public static function register_abilities(): void
+    {
+        if (! function_exists('wp_register_ability')) {
+            return;
+        }
+
+        foreach (self::ability_definitions() as $name => $args) {
+            wp_register_ability($name, $args);
+        }
     }
 
     /**
@@ -302,6 +314,16 @@ class AnchorGenius_Bridge_Abilities
 
         if (! $post instanceof WP_Post) {
             return new WP_Error('post_not_eligible', 'Post was not found.');
+        }
+
+        $builder = AnchorGenius_Bridge_Auth::detect_unsupported_builder((int) $post->ID);
+
+        if ($builder !== null) {
+            return new WP_Error(
+                'unsupported_builder',
+                AnchorGenius_Bridge_Auth::unsupported_builder_message($builder),
+                ['status' => 422, 'builder' => $builder]
+            );
         }
 
         return AnchorGenius_Bridge_Block_Patcher::extract_document($post);

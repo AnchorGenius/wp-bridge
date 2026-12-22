@@ -47,27 +47,31 @@ class AnchorGenius_Bridge_Seo_Meta
     ];
 
     /**
-     * Detects the active supported SEO plugin.
+     * Detects the active supported SEO plugin (filterable via anchorgenius_bridge_detected_seo_plugin).
      */
     public static function detect_active_plugin(): string
     {
+        $detected = 'none';
+
         if (defined('WPSEO_VERSION') || class_exists('WPSEO_Options')) {
-            return 'yoast';
+            $detected = 'yoast';
+        } elseif (defined('RANK_MATH_VERSION') || class_exists('RankMath')) {
+            $detected = 'rank_math';
+        } elseif (defined('SEOPRESS_VERSION')) {
+            $detected = 'seopress';
+        } elseif (defined('THE_SEO_FRAMEWORK_VERSION') || function_exists('the_seo_framework')) {
+            $detected = 'the_seo_framework';
         }
 
-        if (defined('RANK_MATH_VERSION') || class_exists('RankMath')) {
-            return 'rank_math';
+        if (function_exists('apply_filters')) {
+            $filtered = apply_filters('anchorgenius_bridge_detected_seo_plugin', $detected);
+
+            if (is_string($filtered) && array_key_exists($filtered, self::PLUGIN_KEYS)) {
+                return $filtered;
+            }
         }
 
-        if (defined('SEOPRESS_VERSION')) {
-            return 'seopress';
-        }
-
-        if (defined('THE_SEO_FRAMEWORK_VERSION') || function_exists('the_seo_framework')) {
-            return 'the_seo_framework';
-        }
-
-        return 'none';
+        return $detected;
     }
 
     /**
@@ -80,6 +84,68 @@ class AnchorGenius_Bridge_Seo_Meta
         $key = $plugin ?? self::detect_active_plugin();
 
         return self::PLUGIN_KEYS[$key] ?? self::PLUGIN_KEYS['none'];
+    }
+
+    /**
+     * Reads current raw SEO title and meta description post meta without post_title fallback.
+     *
+     * @return array{seo_plugin: string, title: string, meta_description: string}
+     */
+    public static function read_raw_post_meta(int $post_id, ?string $plugin = null): array
+    {
+        $active_plugin = $plugin ?? self::detect_active_plugin();
+
+        if ($active_plugin === 'none') {
+            return [
+                'seo_plugin' => 'none',
+                'title' => '',
+                'meta_description' => '',
+            ];
+        }
+
+        $keys = self::get_meta_keys($active_plugin);
+
+        return [
+            'seo_plugin' => $active_plugin,
+            'title' => (string) get_post_meta($post_id, $keys['title'], true),
+            'meta_description' => (string) get_post_meta($post_id, $keys['description'], true),
+        ];
+    }
+
+    /**
+     * Checks whether live SEO meta values were modified by a human after staging.
+     *
+     * @param  array<string, mixed>  $staged
+     */
+    public static function has_staged_meta_conflict(int $post_id, array $staged, ?string $plugin = null): bool
+    {
+        $active_plugin = $plugin ?? self::detect_active_plugin();
+
+        if ($active_plugin === 'none') {
+            return false;
+        }
+
+        $keys = self::get_meta_keys($active_plugin);
+        $staged_title = isset($staged['meta_title']) && is_string($staged['meta_title']) ? trim($staged['meta_title']) : '';
+        $staged_desc = isset($staged['meta_description']) && is_string($staged['meta_description']) ? trim($staged['meta_description']) : '';
+
+        if ($staged_title !== '' && array_key_exists('base_title', $staged) && is_string($staged['base_title'])) {
+            $live_title = (string) get_post_meta($post_id, $keys['title'], true);
+
+            if ($live_title !== $staged['base_title']) {
+                return true;
+            }
+        }
+
+        if ($staged_desc !== '' && array_key_exists('base_description', $staged) && is_string($staged['base_description'])) {
+            $live_desc = (string) get_post_meta($post_id, $keys['description'], true);
+
+            if ($live_desc !== $staged['base_description']) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -172,24 +238,19 @@ class AnchorGenius_Bridge_Seo_Meta
         }
 
         $plugin = self::detect_active_plugin();
+
+        if ($plugin === 'none') {
+            return self::unsupported_seo_plugin_error();
+        }
+
         $keys = self::get_meta_keys($plugin);
         $clean_patch_id = $patch_id !== null && trim($patch_id) !== '' ? sanitize_text_field($patch_id) : '';
         $existing = get_post_meta((int) $post->ID, self::META_STAGED_SEO, true);
         $existing_array = is_array($existing) ? $existing : [];
-        $existing_patch_ids = [];
+        $existing_active_patch_ids = self::extract_active_patch_ids($existing_array);
 
-        if (isset($existing_array['patch_ids']) && is_array($existing_array['patch_ids'])) {
-            foreach ($existing_array['patch_ids'] as $pid) {
-                if (is_string($pid) && trim($pid) !== '') {
-                    $existing_patch_ids[] = sanitize_text_field($pid);
-                }
-            }
-        } elseif (! empty($existing_array['patch_id']) && is_string($existing_array['patch_id'])) {
-            $existing_patch_ids[] = sanitize_text_field($existing_array['patch_id']);
-        }
-
-        // M9: idempotent patch_id reuse returns HTTP 200 without overwriting other staged fields.
-        if ($clean_patch_id !== '' && in_array($clean_patch_id, $existing_patch_ids, true)) {
+        // Idempotent patch_id reuse returns HTTP 200 without overwriting other staged fields.
+        if ($clean_patch_id !== '' && in_array($clean_patch_id, $existing_active_patch_ids, true)) {
             $reuse_draft_id = isset($existing_array['draft_post_id']) && is_numeric($existing_array['draft_post_id'])
                 ? (int) $existing_array['draft_post_id']
                 : 0;
@@ -205,7 +266,7 @@ class AnchorGenius_Bridge_Seo_Meta
                 'meta_keys' => $keys,
                 'meta_title' => isset($existing_array['meta_title']) && $existing_array['meta_title'] !== '' ? (string) $existing_array['meta_title'] : null,
                 'meta_description' => isset($existing_array['meta_description']) && $existing_array['meta_description'] !== '' ? (string) $existing_array['meta_description'] : null,
-                'patch_ids' => $existing_patch_ids,
+                'patch_ids' => $existing_active_patch_ids,
                 'edit_url' => (string) get_edit_post_link($reuse_edit_target, 'raw'),
             ];
         }
@@ -261,39 +322,61 @@ class AnchorGenius_Bridge_Seo_Meta
             }
         }
 
-        // M9: merge newly staged fields with any previously staged field so staging description
+        // Merge newly staged fields with any previously staged field so staging description
         // never wipes an already-staged title (and vice versa).
-        $merged_title = ($clean_title !== null && $clean_title !== '')
+        $staging_title = $clean_title !== null && $clean_title !== '';
+        $staging_desc = $clean_desc !== null && $clean_desc !== '';
+
+        $merged_title = $staging_title
             ? $clean_title
             : (isset($existing_array['meta_title']) && is_string($existing_array['meta_title']) ? $existing_array['meta_title'] : '');
-        $merged_desc = ($clean_desc !== null && $clean_desc !== '')
+        $merged_desc = $staging_desc
             ? $clean_desc
             : (isset($existing_array['meta_description']) && is_string($existing_array['meta_description']) ? $existing_array['meta_description'] : '');
 
-        $title_patch_id = ($clean_title !== null && $clean_title !== '')
+        $title_patch_id = $staging_title
             ? $clean_patch_id
             : (isset($existing_array['title_patch_id']) && is_string($existing_array['title_patch_id']) ? sanitize_text_field($existing_array['title_patch_id']) : '');
-        $desc_patch_id = ($clean_desc !== null && $clean_desc !== '')
+        $desc_patch_id = $staging_desc
             ? $clean_patch_id
             : (isset($existing_array['description_patch_id']) && is_string($existing_array['description_patch_id']) ? sanitize_text_field($existing_array['description_patch_id']) : '');
 
-        $merged_patch_ids = $existing_patch_ids;
-
-        if ($clean_patch_id !== '' && ! in_array($clean_patch_id, $merged_patch_ids, true)) {
-            $merged_patch_ids[] = $clean_patch_id;
+        // Track only active patch IDs (never retain superseded patch IDs when a field is replaced).
+        $active_patch_ids = [];
+        if ($merged_title !== '' && $title_patch_id !== '') {
+            $active_patch_ids[] = $title_patch_id;
         }
+        if ($merged_desc !== '' && $desc_patch_id !== '' && ! in_array($desc_patch_id, $active_patch_ids, true)) {
+            $active_patch_ids[] = $desc_patch_id;
+        }
+
+        // Snapshot live raw SEO meta values when each field is staged for human-edit conflict detection.
+        $base_title = $staging_title
+            ? (string) get_post_meta((int) $post->ID, $keys['title'], true)
+            : (array_key_exists('base_title', $existing_array) && is_string($existing_array['base_title']) ? $existing_array['base_title'] : null);
+        $base_description = $staging_desc
+            ? (string) get_post_meta((int) $post->ID, $keys['description'], true)
+            : (array_key_exists('base_description', $existing_array) && is_string($existing_array['base_description']) ? $existing_array['base_description'] : null);
 
         $staged_payload = [
             'seo_plugin' => $plugin,
             'meta_title' => $merged_title,
             'meta_description' => $merged_desc,
             'draft_post_id' => $target_id,
-            'patch_id' => $clean_patch_id !== '' ? $clean_patch_id : ($merged_patch_ids[0] ?? ''),
+            'patch_id' => $clean_patch_id !== '' ? $clean_patch_id : ($active_patch_ids[0] ?? ''),
             'title_patch_id' => $title_patch_id,
             'description_patch_id' => $desc_patch_id,
-            'patch_ids' => $merged_patch_ids,
+            'patch_ids' => $active_patch_ids,
             'staged_at' => gmdate('c'),
         ];
+
+        if ($base_title !== null) {
+            $staged_payload['base_title'] = $base_title;
+        }
+
+        if ($base_description !== null) {
+            $staged_payload['base_description'] = $base_description;
+        }
 
         update_post_meta((int) $post->ID, self::META_STAGED_SEO, $staged_payload);
 
@@ -319,7 +402,7 @@ class AnchorGenius_Bridge_Seo_Meta
             'meta_keys' => $keys,
             'meta_title' => $merged_title !== '' ? $merged_title : null,
             'meta_description' => $merged_desc !== '' ? $merged_desc : null,
-            'patch_ids' => $merged_patch_ids,
+            'patch_ids' => $active_patch_ids,
             'edit_url' => (string) get_edit_post_link($edit_target, 'raw'),
         ];
     }
@@ -383,6 +466,19 @@ class AnchorGenius_Bridge_Seo_Meta
         }
 
         $plugin = self::detect_active_plugin();
+
+        if ($plugin === 'none') {
+            return self::unsupported_seo_plugin_error();
+        }
+
+        if (self::has_staged_meta_conflict((int) $post->ID, $staged, $plugin)) {
+            return [
+                'ok' => false,
+                'code' => 'source_modified_conflict',
+                'message' => 'Live SEO metadata was edited after this proposal was staged. Dismiss or re-propose so newer edits are not overwritten.',
+            ];
+        }
+
         $keys = self::get_meta_keys($plugin);
 
         if ($title !== '') {
@@ -393,29 +489,21 @@ class AnchorGenius_Bridge_Seo_Meta
             update_post_meta($post->ID, $keys['description'], $desc);
         }
 
-        $applied_patch_ids = [];
-
-        if (isset($staged['patch_ids']) && is_array($staged['patch_ids'])) {
-            foreach ($staged['patch_ids'] as $pid) {
-                if (is_string($pid) && trim($pid) !== '') {
-                    $clean_pid = sanitize_text_field($pid);
-                    if (! in_array($clean_pid, $applied_patch_ids, true)) {
-                        $applied_patch_ids[] = $clean_pid;
-                    }
-                }
-            }
-        }
-
-        if ($applied_patch_ids === [] && isset($staged['patch_id']) && is_string($staged['patch_id']) && trim($staged['patch_id']) !== '') {
-            $applied_patch_ids[] = sanitize_text_field($staged['patch_id']);
-        }
-
+        $applied_patch_ids = self::extract_active_patch_ids($staged, $title, $desc);
         $primary_patch_id = $applied_patch_ids[0] ?? '';
 
         if (function_exists('delete_post_meta')) {
             delete_post_meta($post->ID, self::META_STAGED_SEO);
         } else {
             update_post_meta($post->ID, self::META_STAGED_SEO, '');
+        }
+
+        if (function_exists('clean_post_cache')) {
+            clean_post_cache((int) $post->ID);
+        }
+
+        if (function_exists('do_action')) {
+            do_action('anchorgenius_bridge_seo_meta_applied', (int) $post->ID, $plugin, $title, $desc);
         }
 
         AnchorGenius_Bridge_Auth::record_audit(
@@ -444,6 +532,51 @@ class AnchorGenius_Bridge_Seo_Meta
             'meta_description' => $desc !== '' ? $desc : null,
             'patch_id' => $primary_patch_id !== '' ? $primary_patch_id : null,
             'patch_ids' => $applied_patch_ids,
+        ];
+    }
+
+    /**
+     * Collects deduplicated active patch IDs for currently staged fields (falling back to legacy
+     * patch_id only when neither title_patch_id nor description_patch_id was recorded).
+     *
+     * @param  array<string, mixed>  $staged
+     * @return list<string>
+     */
+    private static function extract_active_patch_ids(array $staged, ?string $resolved_title = null, ?string $resolved_desc = null): array
+    {
+        $title = $resolved_title ?? (isset($staged['meta_title']) && is_string($staged['meta_title']) ? trim($staged['meta_title']) : '');
+        $desc = $resolved_desc ?? (isset($staged['meta_description']) && is_string($staged['meta_description']) ? trim($staged['meta_description']) : '');
+        $title_pid = isset($staged['title_patch_id']) && is_string($staged['title_patch_id']) ? trim(sanitize_text_field($staged['title_patch_id'])) : '';
+        $desc_pid = isset($staged['description_patch_id']) && is_string($staged['description_patch_id']) ? trim(sanitize_text_field($staged['description_patch_id'])) : '';
+
+        $active = [];
+
+        if ($title !== '' && $title_pid !== '') {
+            $active[] = $title_pid;
+        }
+
+        if ($desc !== '' && $desc_pid !== '' && ! in_array($desc_pid, $active, true)) {
+            $active[] = $desc_pid;
+        }
+
+        if ($title_pid === '' && $desc_pid === '' && isset($staged['patch_id']) && is_string($staged['patch_id']) && trim($staged['patch_id']) !== '') {
+            $active[] = sanitize_text_field($staged['patch_id']);
+        }
+
+        return $active;
+    }
+
+    /**
+     * Returns the canonical refusal error when no supported SEO plugin is active.
+     *
+     * @return array{ok: false, code: string, message: string}
+     */
+    private static function unsupported_seo_plugin_error(): array
+    {
+        return [
+            'ok' => false,
+            'code' => 'seo_plugin_unsupported',
+            'message' => 'No supported SEO plugin detected (Yoast SEO, Rank Math, SEOPress, or The SEO Framework is required to manage SEO titles and descriptions).',
         ];
     }
 

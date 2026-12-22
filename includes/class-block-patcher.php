@@ -298,6 +298,17 @@ class AnchorGenius_Bridge_Block_Patcher
             return self::error('post_not_eligible', 'Target post is not an eligible published post.');
         }
 
+        $builder = AnchorGenius_Bridge_Auth::detect_unsupported_builder((int) $post->ID);
+
+        if ($builder !== null) {
+            return [
+                'ok' => false,
+                'code' => 'unsupported_builder',
+                'message' => AnchorGenius_Bridge_Auth::unsupported_builder_message($builder),
+                'builder' => $builder,
+            ];
+        }
+
         $service_user_id = AnchorGenius_Bridge_Auth::resolve_service_user_for_post((int) $post->ID);
 
         if ($service_user_id <= 0) {
@@ -316,7 +327,7 @@ class AnchorGenius_Bridge_Block_Patcher
 
         // Idempotent retry by patch_id: return existing linked draft copy without creating duplicates.
         if ($clean_patch_id !== '') {
-            $existing_draft = self::find_existing_draft_by_patch_id((int) $post->ID, $clean_patch_id);
+            $existing_draft = self::find_existing_draft_by_patch_id((int) $post->ID, $clean_patch_id, (string) $post->post_type);
 
             if ($existing_draft instanceof WP_Post) {
                 $existing_diff = get_post_meta($existing_draft->ID, self::META_DIFF, true);
@@ -392,6 +403,8 @@ class AnchorGenius_Bridge_Block_Patcher
             return self::error('patch_integrity_failed', 'Patched content failed single-excerpt integrity verification.');
         }
 
+        $draft_author_id = (int) $post->post_author > 0 ? (int) $post->post_author : $service_user_id;
+
         $draft_data = [
             'post_type' => (string) $post->post_type,
             'post_status' => 'draft',
@@ -399,10 +412,10 @@ class AnchorGenius_Bridge_Block_Patcher
             'post_title' => sanitize_text_field((string) $post->post_title.' (SEO Draft)'),
             'post_content' => wp_slash($patched_content),
             'post_excerpt' => wp_slash((string) $post->post_excerpt),
-            'post_author' => $service_user_id,
+            'post_author' => $draft_author_id,
         ];
 
-        $draft_post_id = self::insert_or_update_post_preserving_markup($draft_data, is_update: false);
+        $draft_post_id = self::insert_or_update_post_preserving_markup($draft_data, is_update: false, verified_single_excerpt: true);
 
         if (is_wp_error($draft_post_id) || ! is_int($draft_post_id) || $draft_post_id <= 0) {
             $message = is_wp_error($draft_post_id) ? $draft_post_id->get_error_message() : 'Could not insert draft post.';
@@ -499,8 +512,27 @@ class AnchorGenius_Bridge_Block_Patcher
             return self::error('post_not_eligible', 'Original published post is no longer eligible.');
         }
 
+        $builder = AnchorGenius_Bridge_Auth::detect_unsupported_builder((int) $source->ID);
+
+        if ($builder !== null) {
+            return [
+                'ok' => false,
+                'code' => 'unsupported_builder',
+                'message' => AnchorGenius_Bridge_Auth::unsupported_builder_message($builder),
+                'builder' => $builder,
+            ];
+        }
+
         if (! function_exists('current_user_can') || ! current_user_can('edit_post', $source->ID) || ! current_user_can('edit_post', $draft->ID)) {
             return self::error('forbidden', 'You do not have permission to apply changes to this post.');
+        }
+
+        if (! function_exists('wp_check_post_lock') && defined('ABSPATH') && is_file(ABSPATH.'wp-admin/includes/post.php')) {
+            require_once ABSPATH.'wp-admin/includes/post.php';
+        }
+
+        if (function_exists('wp_check_post_lock') && wp_check_post_lock((int) $source->ID)) {
+            return self::error('post_locked', 'Another editor currently has this post open. Try applying again once they finish.');
         }
 
         $spec = get_post_meta($draft->ID, self::META_PATCH_SPEC, true);
@@ -551,13 +583,33 @@ class AnchorGenius_Bridge_Block_Patcher
         }
 
         $new_content = (string) $reapplied['content'];
+        $baseline_content = self::content_has_blocks($live_content)
+            ? serialize_blocks(parse_blocks($live_content))
+            : $live_content;
+
+        $verified_single_excerpt = self::is_exact_single_excerpt_substitution(
+            $live_content,
+            $new_content,
+            (string) ($reapplied['raw_before'] ?? ''),
+            (string) ($reapplied['after_excerpt'] ?? '')
+        ) || ($baseline_content !== $live_content && self::is_exact_single_excerpt_substitution(
+            $baseline_content,
+            $new_content,
+            (string) ($reapplied['raw_before'] ?? ''),
+            (string) ($reapplied['after_excerpt'] ?? '')
+        ));
+
+        if (! $verified_single_excerpt) {
+            return self::error('apply_verification_failed', 'Patched content failed single-excerpt safety verification.');
+        }
+
         AnchorGenius_Bridge_Webhook::suppress_transition_hook(true);
 
         try {
             $update_result = self::insert_or_update_post_preserving_markup([
                 'ID' => (int) $source->ID,
                 'post_content' => wp_slash($new_content),
-            ], is_update: true);
+            ], is_update: true, verified_single_excerpt: true);
         } finally {
             AnchorGenius_Bridge_Webhook::suppress_transition_hook(false);
         }
@@ -568,7 +620,9 @@ class AnchorGenius_Bridge_Block_Patcher
             return self::error('apply_failed', $message);
         }
 
-        $new_revision = self::compute_revision($new_content);
+        $saved_post = get_post((int) $source->ID);
+        $saved_content = $saved_post instanceof WP_Post ? (string) $saved_post->post_content : $new_content;
+        $new_revision = self::compute_revision($saved_content);
         update_post_meta($source->ID, self::META_LAST_APPLIED_REVISION, $new_revision);
 
         $patch_id = (string) get_post_meta($draft->ID, self::META_PATCH_ID, true);
@@ -1261,7 +1315,8 @@ class AnchorGenius_Bridge_Block_Patcher
     }
 
     /**
-     * Rewrites href, rel, and/or inner text of an existing `<a>` element while preserving unrelated attributes.
+     * Rewrites href, rel, and/or inner text of an existing `<a>` element while preserving unrelated attributes
+     * (including data-href and data-rel) and avoiding regex backreference interpretation in URLs.
      *
      * @param  array{open_tag: string, inner_html: string}  $link
      */
@@ -1274,40 +1329,74 @@ class AnchorGenius_Bridge_Block_Patcher
     ): string {
         $open_tag = $link['open_tag'];
 
-        if ($new_href !== null) {
-            if (preg_match('/\bhref\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', $open_tag) === 1) {
-                $open_tag = (string) preg_replace(
-                    '/\bhref\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i',
-                    'href="'.$new_href.'"',
-                    $open_tag,
-                    1
+        if (preg_match('/^(<a\b)([\s\S]*)(>)$/i', $open_tag, $tag_parts) === 1) {
+            $prefix = $tag_parts[1];
+            $attr_str = $tag_parts[2];
+            $suffix = $tag_parts[3];
+            $attr_pattern = '/(^|\s)([a-zA-Z_:][a-zA-Z0-9_.:-]*)(\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'=<>`]+))?/';
+
+            if ($new_href !== null) {
+                $replaced_href = false;
+                $attr_str = (string) preg_replace_callback(
+                    $attr_pattern,
+                    static function (array $m) use ($new_href, &$replaced_href): string {
+                        if (! $replaced_href && strtolower($m[2]) === 'href') {
+                            $replaced_href = true;
+
+                            return $m[1].'href="'.$new_href.'"';
+                        }
+
+                        return $m[0];
+                    },
+                    $attr_str
                 );
-            } else {
-                $open_tag = substr($open_tag, 0, -1).' href="'.$new_href.'">';
-            }
-        }
 
-        if ($has_rel) {
-            $clean_rel = self::sanitize_rel((string) ($new_rel ?? ''));
-
-            if ($clean_rel === '') {
-                $open_tag = (string) preg_replace('/\s*\brel\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', $open_tag);
-            } else {
-                $escaped_rel = function_exists('esc_attr')
-                    ? esc_attr($clean_rel)
-                    : htmlspecialchars($clean_rel, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-
-                if (preg_match('/\brel\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', $open_tag) === 1) {
-                    $open_tag = (string) preg_replace(
-                        '/\brel\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i',
-                        'rel="'.$escaped_rel.'"',
-                        $open_tag,
-                        1
-                    );
-                } else {
-                    $open_tag = substr($open_tag, 0, -1).' rel="'.$escaped_rel.'">';
+                if (! $replaced_href) {
+                    $attr_str .= ' href="'.$new_href.'"';
                 }
             }
+
+            if ($has_rel) {
+                $clean_rel = self::sanitize_rel((string) ($new_rel ?? ''));
+
+                if ($clean_rel === '') {
+                    $attr_str = (string) preg_replace_callback(
+                        $attr_pattern,
+                        static function (array $m): string {
+                            if (strtolower($m[2]) === 'rel') {
+                                return '';
+                            }
+
+                            return $m[0];
+                        },
+                        $attr_str
+                    );
+                } else {
+                    $escaped_rel = function_exists('esc_attr')
+                        ? esc_attr($clean_rel)
+                        : htmlspecialchars($clean_rel, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+                    $replaced_rel = false;
+                    $attr_str = (string) preg_replace_callback(
+                        $attr_pattern,
+                        static function (array $m) use ($escaped_rel, &$replaced_rel): string {
+                            if (! $replaced_rel && strtolower($m[2]) === 'rel') {
+                                $replaced_rel = true;
+
+                                return $m[1].'rel="'.$escaped_rel.'"';
+                            }
+
+                            return $m[0];
+                        },
+                        $attr_str
+                    );
+
+                    if (! $replaced_rel) {
+                        $attr_str .= ' rel="'.$escaped_rel.'"';
+                    }
+                }
+            }
+
+            $open_tag = $prefix.$attr_str.$suffix;
         }
 
         $inner = $link['inner_html'];
@@ -1322,25 +1411,39 @@ class AnchorGenius_Bridge_Block_Patcher
     }
 
     /**
-     * Extracts a single attribute value from an HTML opening tag's attribute substring.
+     * Extracts a single attribute value from an HTML opening tag's attribute substring
+     * without matching hyphenated prefixes like data-href or data-rel.
      */
     private static function extract_html_attribute(string $attr_str, string $name): ?string
     {
-        $pattern = '/\b'.preg_quote($name, '/').'\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))/i';
+        $target = strtolower($name);
+        $pattern = '/([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+)))?/';
 
-        if (preg_match($pattern, $attr_str, $m) !== 1) {
+        if (preg_match_all($pattern, $attr_str, $matches, PREG_SET_ORDER) === false) {
             return null;
         }
 
-        if ($m[1] !== '') {
-            return $m[1];
+        foreach ($matches as $m) {
+            if (strtolower($m[1]) !== $target) {
+                continue;
+            }
+
+            if (isset($m[2]) && $m[2] !== '') {
+                return $m[2];
+            }
+
+            if (isset($m[3]) && $m[3] !== '') {
+                return $m[3];
+            }
+
+            if (isset($m[4]) && $m[4] !== '') {
+                return $m[4];
+            }
+
+            return '';
         }
 
-        if (isset($m[2]) && $m[2] !== '') {
-            return $m[2];
-        }
-
-        return $m[3] ?? '';
+        return null;
     }
 
     /**
@@ -1672,8 +1775,9 @@ class AnchorGenius_Bridge_Block_Patcher
     }
 
     /**
-     * Splits Classic HTML into balanced direct prose segments inside <p>/<li> containers
-     * and ineligible chunks outside them, properly handling nested <ul>/<ol>/<li> trees.
+     * Splits Classic HTML into balanced direct prose segments inside <p>/<li> containers,
+     * top-level wpautop-stripped paragraphs separated by blank lines, and ineligible chunks
+     * outside them, properly handling nested <ul>/<ol>/<li> trees.
      *
      * @return list<array{eligible: bool, tag: string, block_index: int, offset: int, html: string}>
      */
@@ -1691,8 +1795,55 @@ class AnchorGenius_Bridge_Block_Patcher
         $segment_start = 0;
         $current_state = ['eligible' => false, 'tag' => '', 'block_index' => -1];
 
-        $flush = static function (int $end) use ($content, &$segments, &$segment_start, &$current_state): void {
+        $emit_top_level = static function (int $start, int $end) use ($content, &$segments, &$next_block_index): void {
+            if ($end <= $start) {
+                return;
+            }
+
+            $raw = substr($content, $start, $end - $start);
+            $parts = preg_split('/\r?\n[ \t]*\r?\n/', $raw, -1, PREG_SPLIT_OFFSET_CAPTURE);
+
+            if (! is_array($parts)) {
+                $parts = [[$raw, 0]];
+            }
+
+            foreach ($parts as $part) {
+                $chunk = $part[0];
+                $chunk_offset = $start + (int) $part[1];
+
+                if (trim($chunk) === '') {
+                    continue;
+                }
+
+                if (self::chunk_has_eligible_prose($chunk)) {
+                    $segments[] = [
+                        'eligible' => true,
+                        'tag' => 'p',
+                        'block_index' => $next_block_index++,
+                        'offset' => $chunk_offset,
+                        'html' => $chunk,
+                    ];
+                } else {
+                    $segments[] = [
+                        'eligible' => false,
+                        'tag' => '',
+                        'block_index' => -1,
+                        'offset' => $chunk_offset,
+                        'html' => $chunk,
+                    ];
+                }
+            }
+        };
+
+        $flush = static function (int $end) use ($content, &$segments, &$segment_start, &$current_state, &$stack, &$protected_depth, $emit_top_level): void {
             if ($end <= $segment_start) {
+                return;
+            }
+
+            if ($stack === [] && $protected_depth === 0) {
+                $emit_top_level($segment_start, $end);
+                $segment_start = $end;
+
                 return;
             }
 
@@ -1720,6 +1871,17 @@ class AnchorGenius_Bridge_Block_Patcher
             return ['eligible' => true, 'tag' => $top['tag'], 'block_index' => $top['block_index']];
         };
 
+        $boundary_tags = [
+            'p', 'li', 'ul', 'ol', 'div', 'blockquote', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
+            'caption', 'section', 'article', 'aside', 'header', 'footer', 'nav', 'main', 'figure', 'figcaption',
+            'form', 'fieldset', 'dl', 'dt', 'dd', 'address', 'details', 'summary', 'hr',
+        ];
+        $protected_tags = [
+            'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'code', 'pre', 'script', 'style', 'textarea', 'svg', 'noscript',
+            'title', 'head', 'button', 'option', 'select', 'iframe', 'video', 'audio', 'object', 'embed', 'canvas',
+        ];
+        $void_tags = ['hr', 'br', 'img', 'input', 'meta', 'link', 'source', 'track', 'wbr', 'area', 'base', 'col', 'embed', 'param'];
+
         // Quote-aware tag pattern so attributes containing '>' do not terminate the tag early.
         $pattern = '/<!--.*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9]*)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>/s';
 
@@ -1729,6 +1891,18 @@ class AnchorGenius_Bridge_Block_Patcher
             $end = $pos + strlen($full);
 
             if (str_starts_with($full, '<!--')) {
+                if ($stack === [] && $protected_depth === 0) {
+                    $flush($pos);
+                    $segments[] = [
+                        'eligible' => false,
+                        'tag' => '',
+                        'block_index' => -1,
+                        'offset' => $pos,
+                        'html' => $full,
+                    ];
+                    $segment_start = $end;
+                }
+
                 $cursor = $end;
 
                 continue;
@@ -1736,10 +1910,10 @@ class AnchorGenius_Bridge_Block_Patcher
 
             $is_closing = $m[1][0] === '/';
             $tag = strtolower($m[2][0]);
-            $self_closing = str_ends_with(trim($full), '/>');
+            $self_closing = str_ends_with(trim($full), '/>') || in_array($tag, $void_tags, true);
 
-            $is_boundary_tag = in_array($tag, ['p', 'li', 'ul', 'ol', 'div', 'blockquote', 'table', 'tr', 'td', 'th'], true);
-            $is_protected_tag = in_array($tag, ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'code', 'pre', 'script', 'style', 'textarea', 'svg', 'noscript', 'title', 'head', 'button', 'option', 'select'], true);
+            $is_boundary_tag = in_array($tag, $boundary_tags, true);
+            $is_protected_tag = in_array($tag, $protected_tags, true);
 
             if (! $is_boundary_tag && ! $is_protected_tag) {
                 $cursor = $end;
@@ -1785,6 +1959,21 @@ class AnchorGenius_Bridge_Block_Patcher
         $flush($length);
 
         return $segments;
+    }
+
+    /**
+     * Checks whether a top-level Classic Editor chunk contains non-whitespace eligible or linked text
+     * (excluding standalone shortcodes, HTML comments, protected tags, and media-only tags).
+     */
+    private static function chunk_has_eligible_prose(string $chunk): bool
+    {
+        foreach (self::tokenize_prose($chunk) as $token) {
+            if (($token['type'] === 'eligible' || $token['type'] === 'linked') && trim($token['text']) !== '') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1979,11 +2168,11 @@ class AnchorGenius_Bridge_Block_Patcher
     /**
      * Finds an existing linked draft copy for ($source_post_id, $patch_id) for idempotent retries.
      */
-    private static function find_existing_draft_by_patch_id(int $source_post_id, string $patch_id): ?WP_Post
+    private static function find_existing_draft_by_patch_id(int $source_post_id, string $patch_id, string $post_type = 'any'): ?WP_Post
     {
         if (function_exists('get_posts')) {
             $found = get_posts([
-                'post_type' => 'any',
+                'post_type' => $post_type !== '' ? $post_type : 'any',
                 'post_status' => ['draft', 'pending'],
                 'posts_per_page' => 1,
                 'meta_query' => [
@@ -2024,15 +2213,20 @@ class AnchorGenius_Bridge_Block_Patcher
     }
 
     /**
-     * Inserts or updates a post while suspending KSES only when running as an unauthenticated bearer request
-     * so valid Gutenberg markup (e.g. inline SVGs in untouched blocks) is not silently stripped.
+     * Inserts or updates a post while suspending KSES either for unauthenticated bearer requests
+     * or when the content passed exact single-excerpt verification, so Multisite site admins and
+     * bearer requests never lose valid existing iframes or inline SVGs in untouched blocks.
      *
      * @param  array<string, mixed>  $data
      * @return int|WP_Error
      */
-    private static function insert_or_update_post_preserving_markup(array $data, bool $is_update)
-    {
-        $suspend_kses = (function_exists('get_current_user_id') && (int) get_current_user_id() === 0)
+    private static function insert_or_update_post_preserving_markup(
+        array $data,
+        bool $is_update,
+        bool $verified_single_excerpt = false
+    ) {
+        $is_anonymous_bearer = function_exists('get_current_user_id') && (int) get_current_user_id() === 0;
+        $suspend_kses = ($is_anonymous_bearer || $verified_single_excerpt)
             && function_exists('kses_remove_filters')
             && function_exists('kses_init_filters');
 

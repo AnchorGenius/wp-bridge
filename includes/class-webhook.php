@@ -223,7 +223,7 @@ class AnchorGenius_Bridge_Webhook
     /**
      * Generates a unique delivery identifier (UUID v4).
      */
-    private static function generate_delivery_id(): string
+    public static function generate_delivery_id(): string
     {
         if (function_exists('wp_generate_uuid4')) {
             return (string) wp_generate_uuid4();

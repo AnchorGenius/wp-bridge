@@ -1,6 +1,6 @@
 # WordPress Bridge Example Setup
 
-This folder gives you a working WordPress setup with the AnchorGenius Bridge v2.0.0 plugin mounted directly.
+This folder gives you a working WordPress setup with the AnchorGenius Bridge v2.1.1 plugin mounted directly.
 
 ## 1. Start WordPress locally
 
@@ -14,7 +14,7 @@ Open `http://127.0.0.1:8085/wp-admin/`, finish the WordPress installer, and acti
 
 ## 2. Generate credentials in WordPress
 
-1. Open **Settings -> AnchorGenius Bridge**.
+1. Open **AnchorGenius -> Settings**.
 2. Click **Generate Bearer Token** and copy the `agb_...` token.
 3. Click **Generate Random Webhook Secret** and copy the secret.
 4. Select the post types AnchorGenius may inspect and draft (for example `post` and `page`).
